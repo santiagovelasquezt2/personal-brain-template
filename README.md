@@ -1,0 +1,42 @@
+# Personal Brain for T3 Code
+
+Give your assistants a shared memory on your Mac. The first install starts with an empty index. As you work, the learner saves preferences and pointers to project resources. Each project can use its own tools, accounts, and services.
+
+## Set up your Mac
+
+1. Accept the GitHub invitation while signed in to your personal account. On the repository page, choose **Code → Download ZIP** and expand the archive. To receive future updates with Git, clone the private repository instead. You can also choose **Use this template** to create a separate private repository under your own account.
+2. Install [T3 Code for macOS](https://t3.codes/download). Open a local project and connect your chat provider. Choose Codex or Claude Code for the simplest first check. Cursor models, including Grok through Cursor, use a Cursor rule. The Grok CLI uses its own rule. Other T3 provider adapters need a compatible hook or rule to use the brain.
+3. Install Git and Python 3.9 or later. On a fresh Mac, run `xcode-select --install` in Terminal and let it finish. Check `git --version` and `python3 --version`. Install a recent [Codex CLI](https://github.com/openai/codex#quickstart) even if you normally chat with Claude or Grok. With Homebrew, use `brew install --cask codex`. Run `codex login` with your personal account, then check `codex login status`.
+4. Open the downloaded repository folder as a local project in T3 Code. Ask the assistant: **“Run ./setup from this folder and verify Personal Brain is installed.”** You can also run `./setup` in Terminal from that folder. Run it as your normal Mac user.
+5. Start a **new T3 chat** in any local project. Ask **“What is the title of the shared memory in your starting instructions? Answer without reading files.”** The answer should include **Personal Brain**. Existing chats can keep the instructions they received at startup.
+
+You only install the engine once per Mac user. The installer configures the provider hooks and rules in your home folder, preserves other hook entries, and checks Codex hook trust. It does not install the optional chat providers.
+
+You can start with one project. When you add another project in T3, tell the assistant where that project keeps its current documentation and which tools it uses. The learner can then put those pointers in a project note. Connect each service with your personal account when you need it.
+
+## Check that it learns
+
+In a new chat, state a genuine preference. For example, “For this project, I prefer release notes with the user-visible changes first.” Let the assistant finish. The background learner waits for a quiet period (normally 45 seconds) and runs at most once every five minutes. Model processing takes additional time.
+
+Run `python3 ~/.personal-brain/engine/mind.py status`. Check the last run, recent commits, and log. Open a fresh chat about that project to try the preference. A completed run may make no change when the request is temporary or the preference is already known. Projects grow their own notes as evidence accumulates.
+
+## Storage and controls
+
+| Location | Contents |
+| --- | --- |
+| `~/.personal-brain/brain/` | Local Git repository with preferences and project notes. It starts with no remote. |
+| `~/.personal-brain/state/` | Queue, redacted chat digests, logs, and configuration backups. |
+| `~/.personal-brain/config.json` | Local settings. Edit this file to select a supported learner model or change run intervals. |
+| This template repository | Engine, installer, instructions, and synthetic tests. Personal notes stay outside this checkout. |
+
+Chats use the provider you select in T3. The background learner runs Codex with your account and consumes model usage. It uses excerpts from supported local chat transcripts, including user messages and limited assistant context. Redaction filters known secret formats. Keep credentials out of chat. Routine learning does not upload notes to GitHub. The learner defaults to the model selected by the Codex CLI when launched without user configuration. To select one explicitly, add a `model` field to your existing local config. The default reasoning effort is `medium`. Skill-description edits are opt-in through `skill_roots`.
+
+- **Inspect** — `git -C ~/.personal-brain/brain log -p` shows changes and their model tags. Unknown model information is recorded as unknown.
+- **Undo** — `python3 ~/.personal-brain/engine/mind.py undo` reverts the most recent automatic change.
+- **Update** — in a Git clone of the shared template, run `git pull --ff-only`, then `./setup`. If you downloaded a ZIP, run setup from a fresh copy. Reinstallation preserves learned notes. A repository created with **Use this template** has its own history and receives updates separately.
+- **Pause learning** — set `"enabled": false` in the existing config. To remove all integrations, run `python3 ~/.personal-brain/engine/mind.py uninstall`. Your local notes and history remain.
+- **Troubleshoot** — if the initial check fails, start a fresh provider session on the same local Mac user. Check Codex sign-in and hook trust with `/hooks` in Codex. Run `./setup` again after updating the CLI or moving the Python installation. Read `~/.personal-brain/state/mind.log` if learning stops. For remote T3 environments, install on the machine that actually runs the provider.
+
+## Test the engine
+
+Run `python3 tests/qa.py` from this directory. The suite uses a temporary home, synthetic chats, and a fake Codex executable. It exercises installation, provider input handling, learning, recovery, undo, and uninstallation without a model account.

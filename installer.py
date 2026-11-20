@@ -1,0 +1,403 @@
+"""Install or remove the Personal Brain hooks for Claude, Codex and Grok. Safe to re-run."""
+import json
+import os
+import queue
+import shlex
+import shutil
+import subprocess
+import sys
+import threading
+import time
+from datetime import datetime
+from pathlib import Path
+
+import mind
+
+MARKER = str(mind.ENGINE / "mind.py")  # identifies our hook entries
+PY = str(Path(sys.executable).resolve())
+ENGINE_FILES = ["mind.py", "installer.py", "learner_prompt.md", "learner_output.schema.json", "README.md"]
+
+SEED_INDEX = """# Personal Brain
+
+## How I work
+
+## Map
+"""
+
+
+def say(msg):
+    print("Personal Brain: " + msg)
+
+
+def stamp():
+    return datetime.now().strftime("%Y%m%d-%H%M%S")
+
+
+def backup(path):
+    if path.exists():
+        d = mind.STATE / "backups"
+        d.mkdir(parents=True, exist_ok=True)
+        owner = path.parent.name.lstrip(".") or "root"  # Codex and Cursor both have a hooks.json
+        dest = d / ("%s-%s.%s.bak" % (owner, path.name, stamp()))
+        shutil.copy2(str(path), str(dest))
+        return dest
+    return None
+
+
+def hook_cmd(event, provider=None):
+    args = [PY, MARKER, "hook", event]
+    if provider:
+        args.extend(["--provider", provider])
+    return shlex.join(args)
+
+
+def is_ours(hook):
+    try:
+        args = shlex.split(hook.get("command") or "")
+    except ValueError:
+        return False
+    return len(args) >= 4 and args[1:3] == [MARKER, "hook"]
+
+
+def add_hook(hooks, event, command, timeout):
+    """Add or refresh our handler only. Other handlers, even in the same group, are left alone,
+    and an existing handler keeps its position (Codex trust keys include that index)."""
+    entry = {"type": "command", "command": command, "timeout": timeout}
+    groups = hooks.setdefault(event, [])
+    for g in groups:
+        for i, h in enumerate(g.get("hooks", [])):
+            if is_ours(h):
+                g["hooks"][i] = entry
+                return
+    groups.append({"hooks": [entry]})
+
+
+def remove_hooks(hooks):
+    for event in list(hooks):
+        kept = []
+        for g in hooks[event]:
+            g["hooks"] = [h for h in g.get("hooks", []) if not is_ours(h)]
+            if g["hooks"]:
+                kept.append(g)
+        if kept:
+            hooks[event] = kept
+        else:
+            del hooks[event]
+
+
+# ---------- layout ----------
+
+def install_files():
+    for d in (mind.ROOT, mind.BRAIN, mind.ENGINE, mind.STATE, mind.QUEUE):
+        d.mkdir(parents=True, exist_ok=True)
+    os.chmod(str(mind.ROOT), 0o700)
+    src = Path(__file__).resolve().parent
+    if src != mind.ENGINE.resolve():
+        for name in ENGINE_FILES:
+            shutil.copy2(str(src / name), str(mind.ENGINE / name))
+    cfg = mind.load_config()
+    if not mind.CONFIG.exists() or not os.path.isabs(cfg["codex_bin"]) or not os.access(cfg["codex_bin"], os.X_OK):
+        # first install, or codex moved: store absolute paths, since GUI apps start hooks with a bare PATH
+        path = mind.child_env(cfg)["PATH"]
+        codex, node = shutil.which("codex", path=path), shutil.which("node", path=path)
+        if not codex:
+            raise SystemExit("Personal Brain: can't find the codex CLI; install it, then re-run install")
+        saved = mind.read_json(mind.CONFIG, {})
+        saved["codex_bin"] = codex
+        saved["extra_path"] = sorted(set(saved.get("extra_path", [])) | {str(Path(codex).parent)}
+                                     | ({str(Path(node).parent)} if node else set()))
+        mind.write_json_atomic(mind.CONFIG, saved)  # only overrides; other settings use the engine defaults
+        say("learner: %s on %s" % (cfg.get("model") or "Codex default", codex))
+    if not (mind.BRAIN / ".git").exists():
+        subprocess.run(["git", "init", "-q", str(mind.BRAIN)], check=True)
+        subprocess.run(["git", "-C", str(mind.BRAIN), "config", "user.name", "Personal Brain"], check=True)
+        subprocess.run(["git", "-C", str(mind.BRAIN), "config", "user.email", "personal-brain@localhost"], check=True)
+    if not (mind.BRAIN / "index.md").exists():
+        (mind.BRAIN / "index.md").write_text(SEED_INDEX)
+        mind.git("add", "--", "index.md", check=True)
+        mind.git("-c", "commit.gpgsign=false", "commit", "-q", "-m",
+                 "Set up blank brain" + mind.model_tag("none", "none"), "--", "index.md", check=True)
+    mind.render_context(cfg)
+    say("brain ready at %s" % mind.BRAIN)
+
+
+# ---------- Claude (also covers Grok, which reads Claude's settings) ----------
+
+def install_claude():
+    path = mind.CLAUDE_SETTINGS
+    data = mind.read_json(path, None) if path.exists() else {}
+    if not isinstance(data, dict):
+        raise SystemExit("Personal Brain: %s is not valid JSON, not touching it" % path)
+    hooks = data.setdefault("hooks", {})
+    add_hook(hooks, "SessionStart", hook_cmd("start"), 10)
+    add_hook(hooks, "Stop", hook_cmd("stop", "claude"), 10)
+    backup(path)
+    mind.write_json_atomic(path, data)
+    say("Claude hooks set in %s" % path)
+
+
+def uninstall_claude():
+    path = mind.CLAUDE_SETTINGS
+    data = mind.read_json(path, None)
+    if not data:
+        return
+    backup(path)
+    remove_hooks(data.get("hooks", {}))
+    mind.write_json_atomic(path, data)
+    say("Claude hooks removed")
+
+
+# ---------- Codex ----------
+
+def install_codex(trust=True):
+    path = mind.CODEX_HOME / "hooks.json"
+    data = mind.read_json(path, None) if path.exists() else {}
+    if not isinstance(data, dict):
+        raise SystemExit("Personal Brain: %s is not valid JSON, not touching it" % path)
+    hooks = data.setdefault("hooks", {})
+    add_hook(hooks, "SessionStart", hook_cmd("start"), 10)
+    add_hook(hooks, "Stop", hook_cmd("stop", "codex"), 10)
+    backup(path)
+    mind.write_json_atomic(path, data)
+    say("Codex hooks set in %s" % path)
+    if trust:
+        trust_codex_hooks()
+
+
+class AppServer:
+    """Minimal JSON-RPC client for `codex app-server` (what Codex's own /hooks screen uses)."""
+
+    def __init__(self, codex_bin, env):
+        self.p = subprocess.Popen([codex_bin, "app-server"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                  stderr=subprocess.DEVNULL, text=True, env=env)
+        self.lines = queue.Queue()
+        threading.Thread(target=self._read, daemon=True).start()
+        self.n = 0
+        self.call("initialize", {"clientInfo": {"name": "mind-installer", "title": "Personal Brain", "version": "1"}})
+        self.notify("initialized", {})
+
+    def _read(self):
+        for line in self.p.stdout:
+            self.lines.put(line)
+        self.lines.put(None)
+
+    def notify(self, method, params):
+        self.p.stdin.write(json.dumps({"method": method, "params": params}) + "\n")
+        self.p.stdin.flush()
+
+    def call(self, method, params, timeout=60):
+        self.n += 1
+        rid = self.n
+        self.p.stdin.write(json.dumps({"id": rid, "method": method, "params": params}) + "\n")
+        self.p.stdin.flush()
+        end = time.time() + timeout
+        while time.time() < end:
+            try:
+                line = self.lines.get(timeout=max(0.1, end - time.time()))
+            except queue.Empty:
+                break
+            if line is None:
+                break
+            try:
+                o = json.loads(line)
+            except ValueError:
+                continue
+            if o.get("id") == rid:
+                if "error" in o:
+                    raise RuntimeError("%s: %s" % (method, o["error"]))
+                return o.get("result")
+        raise RuntimeError("%s: no response from codex app-server" % method)
+
+    def close(self):
+        try:
+            self.p.terminate()
+            self.p.wait(5)
+        except Exception:
+            self.p.kill()
+
+
+def our_codex_hooks(srv):
+    """Our two Codex handlers, matched exactly, so a foreign hook that mentions our path is never trusted."""
+    res = srv.call("hooks/list", {"cwds": [str(Path.home())]})
+    hooks = (res.get("data") or [{}])[0].get("hooks", [])
+    mine = {hook_cmd("start"), hook_cmd("stop", "codex")}
+    return [h for h in hooks if h.get("command") in mine]
+
+
+def trust_codex_hooks(strict=True):
+    """Codex keys trust by the hook's position in hooks.json, so another tool reordering it untrusts ours.
+    Returns True when something had to be trusted."""
+    cfg = mind.load_config()
+    env = mind.child_env(cfg)
+    env.pop("MIND_LEARNER", None)
+    env["CODEX_HOME"] = str(mind.CODEX_HOME)
+    srv = AppServer(mind.codex_path(cfg), env)
+    try:
+        ours = our_codex_hooks(srv)
+        pending = [h for h in ours if h.get("trustStatus") != "trusted"]
+        if pending:
+            backup(mind.CODEX_HOME / "config.toml")
+            srv.call("config/batchWrite", {
+                "edits": [{
+                    "keyPath": "hooks.state",
+                    "value": {h["key"]: {"trusted_hash": h["currentHash"]} for h in pending},
+                    "mergeStrategy": "upsert",
+                }],
+                "filePath": None, "expectedVersion": None, "reloadUserConfig": True,
+            })
+        after = our_codex_hooks(srv)
+    finally:
+        srv.close()
+    states = sorted("%s=%s" % (h["eventName"], h["trustStatus"]) for h in after)
+    if len(after) < 2 or any(h["trustStatus"] != "trusted" for h in after):
+        if strict:
+            raise SystemExit("Personal Brain: Codex hooks are not trusted; open Codex and approve them in /hooks")
+        raise RuntimeError("Codex hooks not trusted: %s" % (", ".join(states) or "not found"))
+    if strict:
+        say("Codex hook trust: %s" % ", ".join(states))
+    return bool(pending)
+
+
+def uninstall_codex():
+    path = mind.CODEX_HOME / "hooks.json"
+    data = mind.read_json(path, None)
+    if not data:
+        return
+    backup(path)
+    remove_hooks(data.get("hooks", {}))
+    mind.write_json_atomic(path, data)
+    say("Codex hooks removed")
+
+
+# ---------- Cursor (Grok and other models in Cursor, including T3's Cursor provider) ----------
+
+def install_cursor():
+    path = mind.CURSOR_PROJECTS.parent / "hooks.json"
+    data = mind.read_json(path, None) if path.exists() else {"version": 1}
+    if not isinstance(data, dict):
+        raise SystemExit("Personal Brain: %s is not valid JSON, not touching it" % path)
+    hooks = data.setdefault("hooks", {})
+    if "sessionStart" in hooks:  # older install: Cursor's SDK ignores hook context, the rule file covers it
+        hooks["sessionStart"] = [h for h in hooks["sessionStart"] if not is_ours(h)] or None
+        if hooks["sessionStart"] is None:
+            del hooks["sessionStart"]
+    for event, cmd in (("stop", hook_cmd("stop", "cursor")),):
+        entries = hooks.setdefault(event, [])  # Cursor uses flat lists, not Claude's matcher groups
+        entry = {"command": cmd, "timeout": 10}
+        mine = [i for i, h in enumerate(entries) if is_ours(h)]
+        if mine:
+            entries[mine[0]] = entry
+        else:
+            entries.append(entry)
+    data.setdefault("version", 1)
+    backup(path)
+    mind.write_json_atomic(path, data)
+    say("Cursor hook set in %s" % path)
+    # Cursor (and T3's Cursor provider) loads always-apply rules from plugins, so the brain ships as one.
+    rule, manifest = mind.CURSOR_RULE, mind.CURSOR_PLUGIN / ".cursor-plugin" / "plugin.json"
+    if rule.exists() and not rule.read_text().startswith(mind.CURSOR_RULE_HEAD):
+        raise SystemExit("Personal Brain: %s exists and isn't ours, not touching it" % rule)
+    rule.parent.mkdir(parents=True, exist_ok=True)
+    manifest.parent.mkdir(parents=True, exist_ok=True)
+    mind.write_json_atomic(manifest, {
+        "name": "personal-brain", "displayName": "Personal Brain", "version": "1.0.0",
+        "description": "Supplies personal preferences and a map of sources to consult when relevant.",
+        "rules": "./rules/"})
+    rule.write_text(mind.CURSOR_RULE_HEAD)
+    mind.render_context()
+    say("Cursor plugin written: %s" % mind.CURSOR_PLUGIN)
+
+
+def uninstall_cursor():
+    path = mind.CURSOR_PROJECTS.parent / "hooks.json"
+    data = mind.read_json(path, None)
+    if not isinstance(data, dict):
+        return
+    backup(path)
+    hooks = data.get("hooks", {})
+    for event in list(hooks):
+        hooks[event] = [h for h in hooks[event] if not is_ours(h)]
+        if not hooks[event]:
+            del hooks[event]
+    mind.write_json_atomic(path, data)
+    say("Cursor hooks removed")
+    rule, manifest = mind.CURSOR_RULE, mind.CURSOR_PLUGIN / ".cursor-plugin" / "plugin.json"
+    if rule.exists() and rule.read_text().startswith(mind.CURSOR_RULE_HEAD):
+        rule.unlink()
+        if manifest.exists():
+            manifest.unlink()
+        for d in (rule.parent, manifest.parent, mind.CURSOR_PLUGIN):
+            try:
+                d.rmdir()  # only if empty
+            except OSError:
+                pass
+        say("Cursor plugin removed")
+
+
+# ---------- Grok ----------
+
+def install_grok():
+    rules = mind.GROK_HOME / "rules"
+    rules.mkdir(parents=True, exist_ok=True)
+    link = rules / "personal-brain.md"
+    if link.is_symlink() and Path(os.readlink(str(link))) == mind.CONTEXT:
+        say("Grok rule already linked")
+        return
+    if link.exists() or link.is_symlink():
+        raise SystemExit("Personal Brain: %s exists and isn't ours, not touching it" % link)
+    link.symlink_to(mind.CONTEXT)
+    say("Grok rule linked: %s -> %s" % (link, mind.CONTEXT))
+
+
+def uninstall_grok():
+    link = mind.GROK_HOME / "rules" / "personal-brain.md"
+    if link.is_symlink() and Path(os.readlink(str(link))) == mind.CONTEXT:
+        link.unlink()
+        say("Grok rule removed")
+
+
+def heal():
+    """Daily self-check from the learner: re-add hooks another tool dropped, re-trust ours in Codex.
+    If no provider has our hooks, the user uninstalled on purpose, so leave everything alone."""
+    files = {
+        "Claude": (mind.CLAUDE_SETTINGS, ("SessionStart", "Stop"), install_claude),
+        "Codex": (mind.CODEX_HOME / "hooks.json", ("SessionStart", "Stop"), lambda: install_codex(trust=False)),
+        "Cursor": (mind.CURSOR_PROJECTS.parent / "hooks.json", ("stop",), install_cursor),
+    }
+
+    def present(path, events):
+        hooks = (mind.read_json(path, {}) or {}).get("hooks", {})
+        flat = lambda groups: [h for g in groups for h in (g.get("hooks", [g]) if isinstance(g, dict) else [])]
+        return all(any(is_ours(h) for h in flat(hooks.get(e) or [])) for e in events)
+
+    missing = [name for name, (path, events, _) in files.items() if not present(path, events)]
+    if len(missing) == len(files):
+        return []
+    fixed = []
+    for name in missing:
+        files[name][2]()
+        fixed.append("%s hooks" % name)
+    link = mind.GROK_HOME / "rules" / "personal-brain.md"
+    if not link.is_symlink():
+        install_grok()
+        fixed.append("Grok rule")
+    if trust_codex_hooks(strict=False):
+        fixed.append("Codex hook trust")
+    return fixed
+
+
+def main(cmd, args):
+    if cmd == "install":
+        install_files()
+        install_claude()
+        install_codex(trust="--no-trust" not in args)
+        install_cursor()
+        install_grok()
+        say("installed. New chats in Claude, Codex, Cursor and Grok will load the brain.")
+    else:
+        uninstall_claude()
+        uninstall_codex()
+        uninstall_cursor()
+        uninstall_grok()
+        say("hooks removed. The brain itself is left at %s." % mind.BRAIN)
+    return 0

@@ -1,0 +1,20 @@
+#!/bin/sh
+set -eu
+cd "$(dirname "$0")"
+if ! command -v git >/dev/null || ! git --version >/dev/null 2>&1; then
+  echo "Install the macOS Command Line Tools with xcode-select --install. Then run ./setup again." >&2
+  exit 1
+fi
+if ! command -v python3 >/dev/null || ! python3 -c 'import sys; sys.exit(sys.version_info < (3, 9))'; then
+  echo "Install Python 3.9 or later. Then run ./setup again." >&2
+  exit 1
+fi
+if ! command -v codex >/dev/null || ! codex exec --help | grep -q -- '--ignore-user-config'; then
+  echo "Install or update the Codex CLI. See the Mac setup section in README.md." >&2
+  exit 1
+fi
+if ! codex login status >/dev/null 2>&1; then
+  echo "Run codex login with your personal account. Then run ./setup again." >&2
+  exit 1
+fi
+exec python3 mind.py install

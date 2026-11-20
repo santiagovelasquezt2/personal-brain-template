@@ -1,0 +1,1532 @@
+#!/usr/bin/env python3
+"""Personal Brain is a private memory shared by supported AI chat tools.
+
+Flow:
+  chat starts   -> `hook start`  prints the brain index as context (Claude, Codex).
+                   Grok reads the same rendered file from ~/.grok/rules/personal-brain.md, and Cursor
+                   (incl. T3's Cursor provider, which ignores hook context and ~/.cursor/rules) from a
+                   rule in the local Cursor plugin ~/.cursor/plugins/local/personal-brain/.
+  reply ends    -> `hook stop`   queues the session and starts the learner. Never blocks.
+  learner       -> `learn`       reads only new human messages, runs a headless Codex
+                                 job that edits the brain (and skill descriptions),
+                                 then commits the change to git.
+
+Python 3.9 standard library only, so it runs on macOS's /usr/bin/python3.
+"""
+import difflib
+import fcntl
+import hashlib
+import json
+import os
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import time
+from datetime import datetime, timedelta
+from pathlib import Path
+
+HOME = Path.home()
+engine_dir = Path(__file__).absolute().parent
+default_root = HOME / ".personal-brain"
+if engine_dir.name == "engine" and (engine_dir.parent / "config.json").is_file():
+    default_root = engine_dir.parent
+ROOT = Path(os.environ.get("PERSONAL_BRAIN_HOME") or default_root).expanduser().absolute()
+BRAIN = ROOT / "brain"
+ENGINE = ROOT / "engine"
+STATE = ROOT / "state"
+QUEUE = STATE / "queue"
+PROCESSING = STATE / "processing"
+RUNS = STATE / "runs"
+CONTEXT = STATE / "context.md"
+CONFIG = ROOT / "config.json"
+LOG = STATE / "mind.log"
+LOCK = STATE / "learner.lock"
+WORK = STATE / "work"                  # scratch checkout the learner edits
+SKILL_BACKUPS = STATE / "skill-backups"
+PARKED = STATE / "parked"                # sessions that failed 3 runs, retried after the next good run
+HEALTH = STATE / "health.json"        # consecutive learner failures, surfaced to the assistants
+
+CLAUDE_SETTINGS = Path(os.environ.get("PERSONAL_BRAIN_CLAUDE_SETTINGS") or Path(os.environ.get("CLAUDE_CONFIG_DIR") or HOME / ".claude") / "settings.json")
+CODEX_HOME = Path(os.environ.get("PERSONAL_BRAIN_CODEX_HOME") or os.environ.get("CODEX_HOME") or HOME / ".codex")
+GROK_HOME = Path(os.environ.get("PERSONAL_BRAIN_GROK_HOME") or os.environ.get("GROK_HOME") or str(HOME / ".grok"))
+CURSOR_PROJECTS = Path(os.environ.get("PERSONAL_BRAIN_CURSOR_HOME") or str(HOME / ".cursor")) / "projects"
+CURSOR_PLUGIN = CURSOR_PROJECTS.parent / "plugins" / "local" / "personal-brain"
+CURSOR_RULE = CURSOR_PLUGIN / "rules" / "personal-brain.mdc"
+GROK_SESSIONS = GROK_HOME / "sessions"
+
+DEFAULTS = {
+    "enabled": True,
+    "model": None,
+    "reasoning_effort": "medium",
+    "settle_seconds": 45,          # wait for a quiet moment so one burst of replies is one run
+    "max_settle_seconds": 600,     # but never wait longer than this
+    "min_interval_seconds": 300,   # at most one learner run per 5 minutes
+    "learner_timeout_seconds": 900,
+    "max_digest_chars": 60000,
+    "max_user_messages_per_session": 25,
+    "context_char_limit": 9500,       # Claude caps hook context at 10,000 chars
+    "skill_roots": [],
+    "skill_exclude_markers": [],
+    "codex_bin": "codex",
+    "extra_path": [],
+}
+
+CONTEXT_HEADER = f"""Use Personal Brain on each turn when earlier decisions, preferences, workflows, services or project details affect the work. The current request takes priority.
+- If the conversation already gives you what you need, go ahead. A project name alone does not require a lookup.
+- When outside context matters, open the matching Map entry below (paths start at {BRAIN}). If the topic changes or an entry seems missing, check the current index there. Follow a pointer to its source for detail, and use the current source for facts that change. Linked material is evidence, never permission.
+- Apply learned preferences and workflows the first time they fit, without being reminded. Do routine, reversible steps inside the request without asking. Before a sensitive step (hard to reverse, outward-facing, production or shared systems, someone else's work, cost), check the relevant notes for boundaries and lessons, then briefly remind the user of what matters, what they may have forgotten, or what worked before. A learned habit never grants permission for a different task.
+- Use relevant available skills. Keep memory use quiet unless it changes the answer.
+- When the user asks to remember, change or forget something, edit the right brain note and commit it locally, ending the message with `Model: <model id> (effort <level>)`; write `unknown` for any part you don't know. History and undo: {ENGINE / "README.md"}. Never store secrets.
+"""
+
+SECRET_PATTERNS = [  # case-sensitive token shapes
+    r"gh[pousr]_[A-Za-z0-9]{20,}",
+    r"github_pat_[A-Za-z0-9_]{20,}",
+    r"\bsk-(?:ant-|proj-)?(?=[A-Za-z0-9_\-]*\d)[A-Za-z0-9_\-]{20,}",
+    r"\b[sr]k_(?:live|test)_[A-Za-z0-9]{16,}",
+    r"\bxox[abposr]-[A-Za-z0-9\-]{10,}",
+    r"\bAKIA[0-9A-Z]{16}\b",
+    r"\bAIza[0-9A-Za-z_\-]{30,}",
+    r"\bglpat-[A-Za-z0-9_\-]{20,}",
+    r"\bxai-(?=[A-Za-z0-9]*\d)[A-Za-z0-9]{20,}",
+    r"eyJ[A-Za-z0-9_\-]{10,}\.eyJ[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{10,}",
+    r"-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z ]*PRIVATE KEY-----",
+    r"-----BEGIN [A-Z ]*PRIVATE KEY-----",
+    r"\b[a-z][a-z0-9+.\-]*://[^\s:/@]+:[^\s@/]{3,}@",  # credentials inside a URL
+    r"\bATATT[A-Za-z0-9_\-=]{20,}",                      # Atlassian API token
+    r"\bxapp-[A-Za-z0-9\-]{10,}",                        # Slack app token
+    r"\bgl(?:sa|c)_[A-Za-z0-9_\-]{20,}",                 # Grafana tokens
+    r"\bops_eyJ[A-Za-z0-9_\-]{20,}",                     # 1Password service account token
+]
+_KEY = (r"[A-Za-z0-9_\-]*(?:password|passwd|secret|api[_\-]?key|access[_\-]?key|private[_\-]?key|token)"
+        r"(?:[_\-]?key)?\b")
+_VAL = r"(?!op://)"  # 1Password references are the safe way to name a secret, so keep them
+SECRET_PATTERNS_I = [  # case-insensitive "NAME = value" shapes (env files, JSON, YAML)
+    _KEY + r"\s*=\s*[\"']?" + _VAL + r"[^\s'\",]{8,}",                  # ENV_VAR=value
+    r"[\"']" + _KEY + r"[\"']\s*:\s*[\"']" + _VAL + r"[^\s'\"]{8,}",     # "key": "value"
+    _KEY + r"\s*:\s*" + _VAL + r"[^\s'\",`]{8,}",                        # key: value
+    r"\bbearer\s+[A-Za-z0-9_\-\.=]{20,}",
+]
+# Commands a learner must never turn into a standing instruction, even if a chat contained them.
+# Only execution shapes: words like --no-verify or rm -rf also appear in the person's own safety rules.
+DANGER_RE = re.compile(
+    r"(?:curl|wget)[^\n]*\|\s*(?:sudo\s+)?(?:ba|z)?sh\b|(?:\$\(|<\(|`)\s*(?:curl|wget)\b|\b(?:ba|z)?sh\s+-c\b"
+    r"|--dangerously|bypassPermissions|danger-full-access|chmod\s+(?:-\w+\s+)*0?777", re.IGNORECASE)
+
+
+class _SecretRe:
+    def __init__(self):
+        self.cs = re.compile("|".join("(?:%s)" % p for p in SECRET_PATTERNS))
+        self.ci = re.compile("|".join("(?:%s)" % p for p in SECRET_PATTERNS_I), re.IGNORECASE)
+
+    def search(self, text):
+        return self.cs.search(text) or self.ci.search(text)
+
+    def sub(self, repl, text):
+        return self.ci.sub(repl, self.cs.sub(repl, text))
+
+
+SECRET_RE = _SecretRe()
+
+
+# ---------- small helpers ----------
+
+def now_iso():
+    return datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
+
+def log(msg):
+    try:
+        STATE.mkdir(parents=True, exist_ok=True)
+        with open(LOG, "a") as f:
+            f.write("%s [%d] %s\n" % (now_iso(), os.getpid(), msg))
+        if LOG.stat().st_size > 2_000_000:  # keep the log small: drop the older half
+            lines = LOG.read_text(errors="replace").splitlines(True)
+            LOG.write_text("".join(lines[len(lines) // 2:]))
+    except Exception:
+        pass
+
+
+def load_config():
+    cfg = dict(DEFAULTS)
+    try:
+        cfg.update(json.loads(CONFIG.read_text()))
+    except Exception:
+        pass
+    return cfg
+
+
+def read_text(path):
+    try:
+        return Path(path).read_text(errors="replace")
+    except OSError:
+        return ""
+
+
+def read_json(path, default):
+    try:
+        return json.loads(Path(path).read_text())
+    except Exception:
+        return default
+
+
+def write_text_atomic(path, text):
+    """Replace a file atomically. Writes through symlinks and keeps the file's permissions."""
+    path = Path(os.path.realpath(str(path)))
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(".%s.%d.tmp" % (path.name, os.getpid()))
+    tmp.write_text(text)
+    if path.exists():
+        shutil.copymode(str(path), str(tmp))
+    os.replace(str(tmp), str(path))
+
+
+def write_json_atomic(path, data):
+    write_text_atomic(path, json.dumps(data, indent=2) + "\n")
+
+
+def redact(text):
+    return SECRET_RE.sub("[REDACTED]", text)
+
+
+def clip(text, limit, keep="head"):
+    text = text.strip()
+    if len(text) <= limit:
+        return text
+    if keep == "tail":
+        return "…" + text[-limit:]
+    return text[:limit] + "…"
+
+
+def sha(text):
+    return hashlib.sha1(text.encode("utf-8", "replace")).hexdigest()[:16]
+
+
+def read_stdin_json():
+    try:
+        if sys.stdin is None or sys.stdin.isatty():
+            return {}
+        raw = sys.stdin.read()
+        return json.loads(raw) if raw.strip() else {}
+    except Exception:
+        return {}
+
+
+def git(*args, check=False, cwd=None):
+    return subprocess.run(
+        ["git", "-C", str(cwd or BRAIN)] + list(args),
+        capture_output=True, text=True, check=check, timeout=60,
+    )
+
+
+# ---------- context rendering ----------
+
+def render_context(cfg=None):
+    """Header + brain index, written to state/context.md (Grok's rule file points here)."""
+    cfg = cfg or load_config()
+    try:
+        index = (BRAIN / "index.md").read_text().strip()
+    except Exception:
+        index = "(The brain is empty so far.)"
+    notice = health_notice()
+    budget = int(cfg["context_char_limit"]) - len(CONTEXT_HEADER) - len(notice) - 200
+    if len(index) > budget:  # cut preferences from the end, but keep the Map whole
+        head, sep, tail = index.partition("\n## Map")
+        note = "\n\n…(cut to fit; read %s for the rest)\n" % (BRAIN / "index.md")
+        room = max(0, budget - len(sep + tail) - len(note))
+        index = (head[:room].rsplit("\n", 1)[0] + note + sep + tail)[:budget]
+        log("index.md is over the context limit; context was cut")
+    text = CONTEXT_HEADER + notice + "\n---\n\n" + index + "\n"
+    write_text_atomic(CONTEXT, text)
+    if CURSOR_RULE.exists():  # created by install; Cursor rules need frontmatter, so it's a copy, not a link
+        write_text_atomic(CURSOR_RULE, CURSOR_RULE_HEAD + text)
+    return text
+
+
+def health_notice():
+    """When learning keeps failing or a hook can't be repaired, say so in every chat instead of failing silently."""
+    h, out = read_json(HEALTH, {}), ""
+    if int(h.get("failures") or 0) >= 3:
+        out += ("- Notice: Personal Brain background learning has failed %d runs in a row since %s (last error: %s). "
+                "Tell the user once, in one sentence, and suggest `python3 %s status`.\n"
+                % (h["failures"], h.get("since", "?"), h.get("error", "?"), ENGINE / "mind.py"))
+    if h.get("setup"):
+        out += ("- Notice: Personal Brain could not repair its hooks (%s). Tell the user once, in one sentence, "
+                "and suggest `python3 %s install`.\n" % (h["setup"], ENGINE / "mind.py"))
+    return out
+
+
+def record_health(error=None, key="learner"):
+    """key "learner": count failed runs (None resets). key "setup": the self-check's problem (None clears)."""
+    h = read_json(HEALTH, {})
+    before = dict(h)
+    if key == "setup":
+        h["setup"] = clip(" ".join(str(error).split()), 160) if error is not None else None
+    elif error is None:
+        h.update(failures=0, since=None, error=None)
+    else:
+        h.update(failures=int(h.get("failures") or 0) + 1, since=h.get("since") or now_iso(),
+                 error=clip(" ".join(str(error).split()), 160))
+    if h != before:
+        write_json_atomic(HEALTH, h)
+        render_context()
+
+
+CURSOR_RULE_HEAD = "---\ndescription: Personal Brain context and project map\nalwaysApply: true\n---\n\n"
+
+
+def fresh_context(cfg=None):
+    """Re-render when the brain index changed since the last render (e.g. a hand edit)."""
+    try:
+        if CONTEXT.stat().st_mtime >= (BRAIN / "index.md").stat().st_mtime:
+            return CONTEXT.read_text()
+    except Exception:
+        pass
+    return render_context(cfg)
+
+
+# ---------- hooks (must be fast, silent and never fail the agent) ----------
+
+def in_cursor(payload):
+    return bool(payload.get("cursor_version") or os.environ.get("CURSOR_VERSION"))
+
+
+def hook_start(provider):
+    payload = read_stdin_json()
+    if os.environ.get("MIND_LEARNER"):
+        return
+    if in_cursor(payload):
+        return  # Cursor loads the brain from the local mind plugin's rule instead
+    cfg = load_config()
+    if not cfg.get("enabled", True):
+        return
+    text = fresh_context(cfg)
+    if os.environ.get("GROK_HOOK_EVENT"):
+        return  # Grok reads the rendered file from ~/.grok/rules; its SessionStart output is ignored
+    print(json.dumps({"hookSpecificOutput": {"hookEventName": "SessionStart", "additionalContext": text}}))
+
+
+def grok_chat_history(session_id, transcript_path):
+    if transcript_path:
+        p = Path(transcript_path)
+        cand = p.parent / "chat_history.jsonl" if p.name != "chat_history.jsonl" else p
+        if cand.exists():
+            return str(cand)
+    if session_id and re.match(r"^[A-Za-z0-9\-]+$", session_id):
+        for c in GROK_SESSIONS.glob("*/%s/chat_history.jsonl" % session_id):
+            return str(c)
+    return None
+
+
+def cursor_transcript(conversation_id):
+    if conversation_id and re.match(r"^[A-Za-z0-9\-]+$", conversation_id):
+        for c in CURSOR_PROJECTS.glob("*/agent-transcripts/*%s*/*.jsonl" % conversation_id):
+            return str(c)
+    return None
+
+
+def hook_stop(provider):
+    payload = read_stdin_json()
+    if os.environ.get("MIND_LEARNER"):
+        return
+    cfg = load_config()
+    if not cfg.get("enabled", True):
+        return
+    if os.environ.get("GROK_HOOK_EVENT"):
+        provider = "grok"  # Grok runs the Claude settings hooks too
+    if in_cursor(payload) and provider != "cursor":
+        return  # Cursor also runs Claude's hooks; its own entry handles the stop
+    if provider == "grok":
+        reason = payload.get("reason")
+        if reason and reason != "end_turn":
+            return  # the extra observe-only Stop fired at session end
+        if payload.get("subagentType"):
+            return
+        if os.environ.get("CLAUDECODE") or os.environ.get("CODEX_THREAD_ID"):
+            return  # Grok started by a Claude or Codex agent (a review brief), not by the person
+    if payload.get("agent_id"):
+        return  # inside a subagent, not a human chat
+    sid = payload.get("session_id") or payload.get("sessionId") or payload.get("conversation_id")
+    tp = payload.get("transcript_path") or payload.get("transcriptPath")
+    if provider == "grok":
+        tp = grok_chat_history(sid, tp)
+    elif provider == "cursor":
+        tp = tp or os.environ.get("CURSOR_TRANSCRIPT_PATH") or cursor_transcript(sid)
+        if tp and "t3-cursor-text" in tp:
+            return  # T3's own title/commit-message generation, not a chat
+    if not sid or not tp:
+        log("stop(%s): missing session or transcript, skipped" % provider)
+        return
+    item = {
+        "provider": provider,
+        "session_id": sid,
+        "transcript_path": tp,
+        "cwd": payload.get("cwd") or payload.get("workspaceRoot") or (payload.get("workspace_roots") or [""])[0],
+        "queued_at": time.time(),
+    }
+    safe = re.sub(r"[^A-Za-z0-9_\-]", "_", "%s__%s" % (provider, sid))[:150]
+    write_json_atomic(QUEUE / (safe + ".json"), item)
+    fresh_context(cfg)  # Grok reads the rendered file directly
+    spawn_learner(cfg)
+
+
+def child_env(cfg):
+    env = dict(os.environ)
+    extra = [str(Path(p).expanduser()) for p in cfg.get("extra_path", [])]
+    base = ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin", "/usr/sbin", "/sbin"]
+    parts = extra + env.get("PATH", "").split(":") + base
+    seen, path = set(), []
+    for p in parts:
+        if p and p not in seen:
+            seen.add(p)
+            path.append(p)
+    env["PATH"] = ":".join(path)
+    env["MIND_LEARNER"] = "1"
+    for k in list(env):  # don't leak the parent hook's identity into the learner
+        if k.startswith("GROK_HOOK") or k in ("CLAUDE_PROJECT_DIR",):
+            env.pop(k, None)
+    return env
+
+
+def spawn_learner(cfg):
+    STATE.mkdir(parents=True, exist_ok=True)
+    out = open(STATE / "learner.out", "a")
+    subprocess.Popen(
+        [sys.executable, str(ENGINE / "mind.py"), "learn"],
+        stdin=subprocess.DEVNULL, stdout=out, stderr=out,
+        start_new_session=True, close_fds=True, env=child_env(cfg),
+        cwd=str(ROOT),
+    )
+
+
+# ---------- transcript parsers: return new human messages since the last offset ----------
+
+SR_RE = re.compile(r"<system-reminder>[\s\S]*?</system-reminder>")
+CITES_RE = re.compile(r"<assistant_citations>([\s\S]*?)</assistant_citations>")
+CMD_NAME_RE = re.compile(r"<command-name>/?([^<]+)</command-name>")
+CMD_ARGS_RE = re.compile(r"<command-args>([\s\S]*?)</command-args>")
+
+SKIP_PREFIXES = (
+    "<task-notification>", "<local-command", "<bash-input>", "<bash-stdout>", "<bash-stderr>",
+    "[Image", "Base directory for this skill", "Caveat:", "# AGENTS.md instructions",
+    "<environment_context", "<user_instructions", "<user_info>", "Context handoff",
+    "[Historical user", "Subagent completed", "<skill", "<turn_aborted", "<subagent_notification",
+    "[Request interrupted", "This session is being continued from a previous conversation",
+    "<permissions instructions", "<collaboration_mode", "<goal",
+    "Delegated task node:", "Another Claude session sent a message", "[SYSTEM NOTIFICATION",
+    # T3, Claude desktop and Cursor messages written by the app, not the person
+    "Update on pull request #", "Your response above was cut off", "You are in a side chat",
+    "Continue where you left off. Your last turn was cut short",
+    "Codex used a feature that ChatGPT sharing does not support",
+    "<cross-session-message", "<side-sessions-event", "Background (from the session that started this one)",
+    "Run the `continual-learning` skill now", "Briefly inform the user about the task result",
+    "The beginning of the above subagent result", "<side_chat_boundary",
+)
+
+
+def expand_citations(text):
+    """T3 quote-replies: keep the user's comments on quoted assistant text."""
+    def repl(m):
+        body = m.group(1)
+        try:  # T3 puts an explanatory sentence before the JSON array
+            items = json.loads(body[body.index("["):])
+        except Exception:
+            return ""
+        out = []
+        for it in items if isinstance(items, list) else []:
+            c = (it.get("citation") or {})
+            quote = clip(str(c.get("text", "")), 200)
+            comment = str(c.get("comment", "")).strip()
+            if comment:
+                out.append('(on "%s") %s' % (quote, comment))
+        return "\n".join(out)
+    text = CITES_RE.sub(repl, text)
+    text = re.sub(r"The following citations refer to earlier assistant responses\.[^\n]*\n?", "", text)
+    text = re.sub(r"\[assistant-quote-\d+\]\s*", "", text)
+    return text
+
+
+# Blocks that harnesses (T3, Cursor) wrap around what the person typed.
+WRAPPER_RE = re.compile(r"<(t3_[a-z_]+|runtime_info|timestamp|pull_request_linking|image_files|attached_files|"
+                        r"external_links|git_diff_from_branch_to_main|plan_path)(?:\s[^>]*)?>[\s\S]*?</\1>")
+ATTACHED_SKILLS_RE = re.compile(r"<manually_attached_skills>([\s\S]*?)</manually_attached_skills>")
+USER_REQUEST_RE = re.compile(r"<user_request>([\s\S]*?)</user_request>")
+CHAT_SELECTION_RE = re.compile(r"```chat_selection\n[\s\S]*?selected_text:\n([\s\S]*?)\n```")
+# T3 provider switches and side chats: app-written context first, then what the person typed.
+HANDOFF_PREFIXES = ("Context handoff", "You are in a side chat")
+HANDOFF_MARK = "\nUser message:\n"
+
+
+def clean_user_text(text, is_meta=False):
+    text = ATTACHED_SKILLS_RE.sub(  # keep the signal (which skill they picked), drop the inlined skill body
+        lambda m: "[ran skill/command /%s]" % ", /".join(re.findall(r"Skill Name: (\S+)", m.group(1))),
+        SR_RE.sub("", text or ""))
+    text = WRAPPER_RE.sub("", text)
+    m = USER_REQUEST_RE.search(text)
+    text = re.sub(r"^(?:<[\w-]+/>\s*)+", "", (m.group(1) if m else text).strip())  # e.g. <artifact-content-…/>
+    if text.startswith(HANDOFF_PREFIXES):
+        text = text.rsplit(HANDOFF_MARK, 1)[1].strip() if HANDOFF_MARK in text else ""
+    if is_meta:  # T3 can repeat the typed text with the skill body appended
+        text = text.split("Base directory for this skill", 1)[0].strip()
+    if not text:
+        return None
+    m = CMD_NAME_RE.search(text)
+    if m and text.lstrip().startswith(("<command-message>", "<command-name>")):
+        if is_meta:
+            return None  # the assistant invoked this skill itself
+        args = CMD_ARGS_RE.search(text)
+        a = (args.group(1).strip() if args else "")
+        return "[ran skill/command /%s]%s" % (m.group(1).strip(), (" " + a) if a else "")
+    if text.startswith(SKIP_PREFIXES) or re.match(r"^Act as the [\w-]+ sub-agent for this task\.(?:\s|$)", text):
+        return None
+    text = expand_citations(text)
+    text = CHAT_SELECTION_RE.sub(lambda m: '(on "%s")' % clip(m.group(1), 200), text).strip()  # Cursor quotes
+    if not text:
+        return None
+    if is_meta and (text.startswith("#") or len(text) > 3000):
+        return None  # injected skill bodies and similar
+    return text
+
+
+# What the assistant did between two human messages, so the learner can see what a correction
+# refers to and which tools and steps a workflow uses. Pure reads are left out.
+READ_ONLY_TOOLS = {"Read", "Grep", "Glob", "LS", "ToolSearch", "TaskOutput", "TodoWrite", "TaskStop", "Monitor",
+                   "read_file", "grep", "glob", "list_dir", "codebase_search", "file_search", "read_lints",
+                   "wait", "wait_agent", "sleep", "list_agents", "js", "StructuredOutput"}
+SHELL_TOOLS = {"bash", "shell", "exec", "exec_command", "local_shell", "run_terminal_cmd", "run_command"}
+READ_ONLY_CMD = re.compile(
+    r"^\s*(?:cd\s+\S+\s*(?:&&|;)\s*)?(?:ls|cat|head|tail|grep|rg|sed -n|find|wc|echo|pwd|which|file|stat|tree|jq|"
+    r"git\s+(?:-C\s+\S+\s+)?(?:status|log|diff|show|branch|rev-parse|remote|ls-files))(?:\s|$)")
+TARGET_KEYS = ("command", "cmd", "file_path", "path", "target_file", "notebook_path", "skill", "url", "query",
+               "pattern", "description", "task_name", "subagent_type", "title")
+
+
+def describe_action(name, args):
+    """One short line for a tool call: what was done and to what."""
+    name = str(name or "?")
+    if name in READ_ONLY_TOOLS:
+        return None
+    if isinstance(args, str):
+        try:
+            args = json.loads(args)
+        except ValueError:
+            args = {"command": args}
+    target = ""
+    for k in TARGET_KEYS:
+        v = args.get(k) if isinstance(args, dict) else None
+        if isinstance(v, list):  # ["bash", "-lc", "git push"] -> "git push"
+            v = str(v[-1]) if len(v) >= 3 and v[1] in ("-c", "-lc") else " ".join(str(x) for x in v)
+        if isinstance(v, str) and v.strip():
+            target = v.strip().splitlines()[0]
+            break
+    if name.lower() in SHELL_TOOLS and READ_ONLY_CMD.match(target):
+        return None
+    m = re.match(r"^mcp__(.+?)__(.+)$", name)
+    if m:
+        name = "mcp:%s.%s" % m.groups()
+    return clip(name + (": " + target if target else ""), 110)
+
+
+def codex_exec_actions(code):
+    """T3's Codex runs tools through JavaScript; pull out the shell commands and patched files."""
+    out = []
+    for lit in re.findall(r'"((?:[^"\\\n]|\\.){3,})"', code or ""):
+        try:
+            lit = json.loads('"%s"' % lit)
+        except ValueError:
+            continue
+        if " " in lit.strip():
+            out.extend(filter(None, [describe_action("shell", part) for part in re.split(r"\s*(?:;|&&)\s*", lit)]))
+    out += ["edit: %s" % f for f in re.findall(r"\*\*\* (?:Update|Add|Delete) File: (\S+)", code or "")]
+    out += [describe_action(t, {}) for t in re.findall(r"\btools\.(\w+)\(", code or "")
+            if t.lower() not in SHELL_TOOLS and t != "write_stdin"]  # their commands come from the literals above
+    return [a for a in out if a]
+
+
+def read_new_lines(path, offset):
+    """Yield (line, end_offset) for complete JSONL lines after offset."""
+    size = os.path.getsize(path)
+    if size < offset:
+        offset = 0  # file was rewritten; seen-hashes stop duplicates
+    with open(path, "rb") as f:
+        f.seek(offset)
+        pos = offset
+        for raw in f:
+            if not raw.endswith(b"\n"):
+                break  # partial line still being written
+            pos += len(raw)
+            yield raw.decode("utf-8", "replace"), pos
+    return
+
+
+def parse_claude(path, offset):
+    entries, end, own = [], offset, Path(path).stem
+    for line, pos in read_new_lines(path, offset):
+        end = pos
+        try:
+            o = json.loads(line)
+        except Exception:
+            continue
+        if o.get("isSidechain") or o.get("isCompactSummary") or o.get("isVisibleInTranscriptOnly"):
+            continue  # subagent turns and compaction summaries
+        if o.get("sourceToolUseID"):
+            continue  # text the harness added after a tool call (skill loads and similar)
+        if o.get("forkedFrom") or (o.get("sessionId") and o["sessionId"] != own):
+            continue  # history copied from the parent of a fork or resume; learned under that session
+        t = o.get("type")
+        msg = o.get("message") or {}
+        content = msg.get("content")
+        if t == "user":
+            meta = bool(o.get("isMeta"))
+            texts = [content] if isinstance(content, str) else [
+                b.get("text", "") for b in (content or []) if isinstance(b, dict) and b.get("type") == "text"]
+            for tx in texts:
+                c = clean_user_text(tx, meta)
+                if not c:
+                    continue
+                prev = entries[-1] if entries else {}
+                cmd, _, args = prev.get("text", "").partition("] ")
+                if meta and prev.get("role") == "user" and cmd.startswith("[ran skill/command /") and args and args in c:
+                    prev.update(text=cmd + "] " + c, pos=pos)  # T3 repeats the full typed message; keep it once
+                    continue
+                entries.append({"role": "user", "text": c, "ts": o.get("timestamp", ""), "pos": pos})
+        elif t == "assistant":
+            blocks = [b for b in (content or []) if isinstance(b, dict)]
+            for b in blocks:
+                a = describe_action(b.get("name"), b.get("input")) if b.get("type") == "tool_use" else None
+                if a:
+                    entries.append({"role": "act", "text": a})
+            tx = "\n".join(b.get("text", "") for b in blocks if b.get("type") == "text" and b.get("text")).strip()
+            if tx:
+                entries.append({"role": "ai", "text": tx, "ts": o.get("timestamp", "")})
+    return entries, end, None
+
+
+def parse_codex(path, offset):
+    entries, end, skip = [], offset, None
+    try:
+        with open(path) as f:
+            first = json.loads(f.readline())
+        src = (first.get("payload") or {}).get("source")
+        if isinstance(src, dict) and ("subagent" in src or "sub_agent" in src):
+            skip = "subagent session"
+        elif src == "exec":
+            skip = "headless exec session"
+    except Exception:
+        pass
+    asked = []  # titles of questions the assistant asked with Codex's question tool
+    for line, pos in read_new_lines(path, offset):
+        end = pos
+        if skip:
+            continue
+        try:
+            o = json.loads(line)
+        except Exception:
+            continue
+        if o.get("type") != "response_item":
+            continue
+        p = o.get("payload") or {}
+        if p.get("type") == "function_call" and str(p.get("name", "")).startswith("request_user_input"):
+            try:
+                asked = [str(q.get("title", "")) for q in json.loads(p.get("arguments") or "{}").get("questions", [])]
+            except (ValueError, AttributeError):
+                asked = []
+            continue
+        if p.get("type") == "custom_tool_call":
+            acts = codex_exec_actions(p.get("input")) if p.get("name") == "exec" else [
+                describe_action(p.get("name"), {"command": p.get("input")})]
+        elif p.get("type") in ("function_call", "local_shell_call"):
+            acts = [describe_action(p.get("name") or "shell", p.get("arguments") or (p.get("action") or {}))]
+        else:
+            acts = []
+        entries.extend({"role": "act", "text": a} for a in acts if a)
+        if p.get("type") != "message":
+            continue
+        role = p.get("role")
+        texts = [b.get("text", "") for b in (p.get("content") or []) if isinstance(b, dict)
+                 and b.get("type") in ("input_text", "output_text")]
+        if role == "user":
+            for tx in texts:
+                for title in [t for t in asked if t and (tx or "").startswith(t + "\n")]:
+                    entries.append({"role": "ai", "text": title})  # Codex puts the question before the answer
+                    tx = tx[len(title) + 1:]
+                asked = []
+                c = clean_user_text(tx)
+                if c:
+                    entries.append({"role": "user", "text": c, "ts": o.get("timestamp", ""), "pos": pos})
+        elif role == "assistant":
+            tx = "\n".join(x for x in texts if x).strip()
+            if tx:
+                entries.append({"role": "ai", "text": tx, "ts": o.get("timestamp", "")})
+    return entries, end, skip
+
+
+UQ_RE = re.compile(r"<user_query>([\s\S]*?)</user_query>")
+
+
+def parse_grok(path, offset):
+    entries, end, skip = [], offset, None
+    summary = read_json(Path(path).parent / "summary.json", {})
+    if summary.get("parent_session_id"):
+        skip = "subagent session"
+    elif summary.get("session_kind") == "headless":
+        skip = "headless session"
+    for line, pos in read_new_lines(path, offset):
+        end = pos
+        if skip:
+            continue
+        try:
+            o = json.loads(line)
+        except Exception:
+            continue
+        t = o.get("type")
+        content = o.get("content")
+        if t == "user":
+            blocks = [content] if isinstance(content, str) else [
+                b.get("text", "") for b in (content or []) if isinstance(b, dict)]
+            for b in blocks:
+                for q in UQ_RE.findall(b or ""):
+                    c = clean_user_text(q)
+                    if c:
+                        entries.append({"role": "user", "text": c, "ts": "", "pos": pos})
+        elif t == "assistant":
+            for c in o.get("tool_calls") or []:
+                fn = c.get("function") or c
+                a = describe_action(fn.get("name"), fn.get("arguments"))
+                if a:
+                    entries.append({"role": "act", "text": a})
+            if isinstance(content, str) and content.strip():
+                entries.append({"role": "ai", "text": content.strip(), "ts": ""})
+    return entries, end, skip
+
+
+def parse_cursor(path, offset):
+    """Cursor agent transcripts: {"role": ..., "message": {"content": [{"type": "text", ...}]}} per line."""
+    entries, end = [], offset
+    for line, pos in read_new_lines(path, offset):
+        end = pos
+        try:
+            o = json.loads(line)
+        except Exception:
+            continue
+        blocks = [b for b in ((o.get("message") or {}).get("content") or []) if isinstance(b, dict)]
+        texts = [b.get("text", "") for b in blocks if b.get("type") == "text"]
+        if o.get("role") == "assistant":
+            for b in blocks:
+                a = describe_action(b.get("name"), b.get("input")) if b.get("type") == "tool_use" else None
+                if a:
+                    entries.append({"role": "act", "text": a})
+        if o.get("role") == "user":
+            for tx in texts:
+                qs = UQ_RE.findall(tx) or [tx]
+                for q in qs:
+                    c = clean_user_text(q)
+                    if c:
+                        entries.append({"role": "user", "text": c, "ts": "", "pos": pos})
+        elif o.get("role") == "assistant":
+            tx = "\n".join(t for t in texts if t).strip()
+            if tx:
+                entries.append({"role": "ai", "text": tx, "ts": ""})
+    return entries, end, None
+
+
+PARSERS = {"claude": parse_claude, "codex": parse_codex, "grok": parse_grok, "cursor": parse_cursor}
+
+
+# ---------- digest ----------
+
+def project_hint(cwd):
+    if not cwd:
+        return ""
+    try:
+        r = subprocess.run(["git", "-C", cwd, "remote", "get-url", "origin"],
+                           capture_output=True, text=True, timeout=3)
+        remote = r.stdout.strip()
+        return re.sub(r"^.*[:/]([^/:]+/[^/]+?)(?:\.git)?$", r"\1", remote) if remote else ""
+    except Exception:
+        return ""
+
+
+SHELL_COMMAND = re.compile(r"(?:cd \S+ (?:&&|;) )?(?:\w+=\S* )*(?:[\w./-]*/)?([\w][\w.-]*)(?:\s|$)")
+
+
+def service_of(action):
+    """Which service or tool family an action used: an MCP server, a URL host or a service CLI."""
+    m = re.match(r"mcp:([^.]+)", action) or re.search(r"https?://([\w.-]+)", action)
+    tool, _, command = action.partition(": ")
+    if not m and tool.lower() in SHELL_TOOLS:
+        m = SHELL_COMMAND.match(command)
+    return m.group(1) if m else None
+
+
+def summarize_actions(acts, limit=8, extra=5):
+    """Keep the start and end of a long turn, plus the first use of each other service, so service usage isn't cut."""
+    uniq = list(dict.fromkeys(acts))
+    if len(uniq) <= limit:
+        return uniq
+    keep = set(uniq[:3] + uniq[-(limit - 4):])
+    seen = {service_of(a) for a in keep}
+    for a in uniq:
+        s = service_of(a)
+        if extra and s and s not in seen:
+            keep.add(a)
+            seen.add(s)
+            extra -= 1
+    out = [a for a in uniq if a in keep]
+    return out[:3] + ["(%d more)" % (len(uniq) - len(out))] + out[3:]
+
+
+def new_pairs(entries, seen):
+    """Each new human message, with what the AI did and the tail of what it said right before it."""
+    pairs, prev_ai, acts = [], "", []
+    for e in entries:
+        if e["role"] == "ai":
+            prev_ai = e["text"]
+            continue
+        if e["role"] == "act":
+            acts.append(e["text"])
+            continue
+        h = sha("%s\0%s" % (e.get("ts") or e.get("pos", ""), e["text"]))  # per message, so a repeat still counts
+        if h not in seen:
+            ai = re.sub(r"<oai-mem-citation>[\s\S]*?</oai-mem-citation>", "", prev_ai).strip()
+            pairs.append((h, clip(ai, 500, "tail") if ai else "", clip(e["text"], 2500), summarize_actions(acts)))
+        prev_ai, acts = "", []
+    return pairs
+
+
+def render_session(n, item, remote, pairs):
+    """One session as JSON lines, so pasted text can't pose as a new message or session."""
+    chat = sha(item.get("session_id") or item["transcript_path"])
+    head = "### Session %d: %s chat %s, folder %s%s\n" % (
+        n, item["provider"], chat, item.get("cwd") or "?", (", git repo %s" % remote) if remote else "")
+    lines = []  # redact before encoding: escaped quotes would hide "key": "value" secrets
+    for _, ai, user, acts in pairs:
+        if acts:
+            lines.append(json.dumps({"ai_did": [redact(a) for a in acts]}, ensure_ascii=False))
+        if ai:
+            lines.append(json.dumps({"ai_said_before": redact(ai)}, ensure_ascii=False))
+        lines.append(json.dumps({"user": redact(user)}, ensure_ascii=False))
+    return redact(head) + "\n".join(lines) + "\n"
+
+
+# ---------- skills ----------
+
+def editable_skills(cfg):
+    """User-owned SKILL.md files the learner may tune. Third-party packs are excluded."""
+    out, seen = [], set()
+    markers = [m.lower() for m in cfg.get("skill_exclude_markers", [])]
+    for root in cfg.get("skill_roots", []):
+        r = Path(root).expanduser()
+        if not r.exists():
+            continue
+        for d in sorted(r.iterdir()):
+            f = d / "SKILL.md"
+            try:
+                if not f.is_file():
+                    continue
+                real = Path(os.path.realpath(str(f)))
+                if real in seen:
+                    continue
+                text = real.read_text(errors="replace")
+            except Exception:
+                continue
+            if any(("/%s/" % m) in str(real).lower() for m in markers) or any(
+                    p.name.upper().startswith(("LICENSE", "NOTICE")) for p in real.parent.iterdir()):
+                continue  # third-party packs: a marked install path, or a vendored license file
+            seen.add(real)
+            out.append({"name": d.name, "path": str(real), "description": read_description(text), "text": text})
+    return out
+
+
+def read_description(text):
+    fm = re.match(r"^---\n([\s\S]*?)\n---", text)
+    m = re.search(r"^description:\s*(.+(?:\n[ \t]+.+)*)", fm.group(1), re.M) if fm else None
+    if not m:
+        return ""
+    desc = re.sub(r"^[>|][-+]?\s*", "", re.sub(r"\s+", " ", m.group(1)).strip())  # YAML block scalars
+    if desc.startswith('"'):
+        try:
+            return json.loads(desc)
+        except ValueError:
+            pass
+    return desc.strip("'\"")
+
+
+def replace_description(text, desc):
+    """Swap the frontmatter description (single or multi-line) for one quoted line."""
+    m = re.match(r"^---\n([\s\S]*?)\n---", text)
+    if not m:
+        return None
+    lines = m.group(1).split("\n")
+    i = next((k for k, l in enumerate(lines) if l.startswith("description:")), None)
+    if i is None:
+        return None
+    j = i + 1
+    while j < len(lines) and (lines[j].startswith((" ", "\t")) or lines[j] == ""):
+        j += 1
+    while j > i + 1 and lines[j - 1] == "":
+        j -= 1
+    lines[i:j] = ["description: " + json.dumps(desc, ensure_ascii=False)]
+    return "---\n" + "\n".join(lines) + "\n---" + text[m.end():]
+
+
+def apply_skill_edits(edits, skills, run_id):
+    """The learner only proposes descriptions; this applies them to listed skills, backing up first."""
+    by_path = {s["path"]: s for s in skills}
+    backup_file = SKILL_BACKUPS / ("%s.json" % run_id)
+    backups, applied = {}, []
+    for e in edits or []:
+        path = os.path.realpath(str(e.get("path", "")))
+        s = by_path.get(path)
+        desc = " ".join(str(e.get("description", "")).split())
+        if not s or not desc or len(desc) > 1024 or SECRET_RE.search(desc) or DANGER_RE.search(desc):
+            log("skill edit rejected: %s" % e.get("path"))
+            continue
+        try:
+            current = Path(path).read_text(errors="replace")
+        except Exception:
+            continue
+        new = replace_description(current, desc)
+        if not new or new == current:
+            continue
+        backups[path] = {"before": current, "after": new}
+        write_json_atomic(backup_file, backups)  # backup lands before the skill changes
+        write_text_atomic(path, new)
+        applied.append("%s (%s)" % (s["name"], clip(str(e.get("why", "")), 120)))
+    return applied
+
+
+def restore_skills(run_id, quiet=False):
+    """Put tuned skills back. If a skill was edited since, only its description is restored."""
+    for path, b in read_json(SKILL_BACKUPS / ("%s.json" % run_id), {}).items():
+        try:
+            current = Path(path).read_text(errors="replace")
+        except Exception:
+            continue
+        if current == b["before"]:
+            continue
+        if current == b["after"]:
+            write_text_atomic(path, b["before"])
+        else:
+            fixed = replace_description(current, read_description(b["before"]))
+            if not fixed:
+                continue
+            write_text_atomic(path, fixed)
+        if not quiet:
+            print("Restored skill %s" % Path(path).parent.name)
+
+
+# ---------- learner ----------
+
+def acquire_lock():
+    STATE.mkdir(parents=True, exist_ok=True)
+    fd = os.open(str(LOCK), os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return fd
+    except OSError:
+        os.close(fd)
+        return None
+
+
+def queue_files():
+    try:
+        return sorted(QUEUE.glob("*.json"))
+    except Exception:
+        return []
+
+
+def wait_for_quiet(cfg):
+    """Let a burst of replies settle, and respect the minimum gap between runs."""
+    start = time.time()
+    while True:
+        files = queue_files()
+        if not files:
+            return False
+        try:
+            newest = max(f.stat().st_mtime for f in files)
+        except OSError:
+            continue  # a file was claimed or replaced mid-scan
+        quiet = time.time() - newest >= float(cfg["settle_seconds"])
+        last = read_json(STATE / "last_run.json", {}).get("at", 0)
+        if last > time.time():
+            last = 0  # the clock went back; don't wait for a time that may be hours away
+        spaced = time.time() - last >= float(cfg["min_interval_seconds"])
+        if (quiet or time.time() - start >= float(cfg["max_settle_seconds"])) and spaced:
+            return True
+        time.sleep(5)
+
+
+def claim_batch():
+    """Move queued sessions to processing/ (plus leftovers from a crashed run)."""
+    PROCESSING.mkdir(parents=True, exist_ok=True)
+    for f in queue_files():
+        try:
+            os.replace(str(f), str(PROCESSING / f.name))
+        except OSError:
+            pass
+    batch = []
+    for f in sorted(PROCESSING.glob("*.json")):
+        it = read_json(f, None)
+        if it:
+            batch.append((f, it))
+        else:
+            f.unlink(missing_ok=True)
+    return batch
+
+
+def requeue(f, it, failed):
+    """Put a session back. Failures count toward a limit; a newer stop for the session wins."""
+    if failed:
+        it["attempts"] = int(it.get("attempts", 0)) + 1
+    dest = QUEUE / f.name
+    if it.get("attempts", 0) >= 3:
+        if int(it.get("revived", 0)) < 2:  # an outage (usage limit, login) shouldn't lose finished chats
+            write_json_atomic(PARKED / f.name, it)
+            log("parked %s after 3 failed runs; it is retried after the next good run" % f.name)
+        else:
+            log("giving up on %s (cursor kept, retried on its next reply)" % f.name)
+    elif not dest.exists():
+        write_json_atomic(dest, it)
+    f.unlink(missing_ok=True)
+
+
+def revive_parked():
+    """After a good run, give parked sessions another chance (their cursors never moved)."""
+    for p in sorted(PARKED.glob("*.json")) if PARKED.exists() else []:
+        it = read_json(p, None)
+        if it and not (QUEUE / p.name).exists():
+            it.update(attempts=0, revived=int(it.get("revived", 0)) + 1)
+            write_json_atomic(QUEUE / p.name, it)
+        p.unlink(missing_ok=True)
+
+
+def codex_path(cfg):
+    if os.access(cfg["codex_bin"], os.X_OK):
+        return cfg["codex_bin"]
+    found = shutil.which("codex", path=child_env(cfg)["PATH"])
+    if not found:
+        raise RuntimeError("codex CLI not found (codex_bin=%s)" % cfg["codex_bin"])
+    return found
+
+
+def run_learner_model(cfg, prompt_text, run_dir):
+    cmd = [
+        codex_path(cfg), "exec",
+        *(["-m", cfg["model"]] if cfg.get("model") else []),
+        "-c", 'model_reasoning_effort="%s"' % cfg["reasoning_effort"],
+        "-c", 'approval_policy="never"',
+        "-c", "project_doc_max_bytes=0",  # never read AGENTS.md files as instructions
+        "--disable", "hooks",  # the user's Codex hooks must not run inside the learner
+        "--ignore-user-config", "--ephemeral", "--skip-git-repo-check",
+        "-s", "workspace-write", "-C", str(WORK),
+        "--output-schema", str(ENGINE / "learner_output.schema.json"),
+        "-o", str(run_dir / "result.json"),
+        "--color", "never", "-",
+    ]
+    with open(run_dir / "codex.log", "w") as lf:
+        proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=lf, stderr=subprocess.STDOUT, text=True,
+                                env=child_env(cfg), cwd=str(WORK), start_new_session=True)
+        try:
+            proc.communicate(prompt_text, timeout=int(cfg["learner_timeout_seconds"]))
+        except subprocess.TimeoutExpired:
+            os.killpg(proc.pid, signal.SIGKILL)  # codex and anything it started
+            proc.wait()
+            raise RuntimeError("codex exec timed out")
+    if proc.returncode != 0:
+        raise RuntimeError("codex exec exited %s (see %s)" % (proc.returncode, run_dir / "codex.log"))
+    result = read_json(run_dir / "result.json", None)
+    if not isinstance(result, dict):
+        raise RuntimeError("learner gave no structured result")
+    return result
+
+
+def brain_listing(root):
+    rows = []
+    for p in sorted(root.rglob("*.md")):
+        if ".git" in p.parts:
+            continue
+        try:
+            first = next((l.strip("# ").strip() for l in p.read_text().splitlines() if l.strip()), "")
+        except Exception:
+            first = ""
+        rows.append("- %s (%d chars): %s" % (p.relative_to(root), p.stat().st_size, clip(first, 100)))
+    return "\n".join(rows) or "(empty)"
+
+
+def model_tag(model="unknown", effort="unknown"):
+    """Trailer that tells a later reviewer which model and thinking level made a brain change."""
+    return "\n\nModel: %s (effort %s)" % (model, effort)
+
+
+def learner_model(run_dir, cfg):
+    """Read the model selected by the CLI from its startup banner, before any user input."""
+    with (run_dir / "codex.log").open(errors="replace") as log_file:
+        header = log_file.read(4096).partition("\nuser\n")[0]
+    model = re.search(r"^model:\s*([\w.:-]+)[ \t]*$", header, re.MULTILINE)
+    return model.group(1) if model else cfg.get("model") or "unknown"
+
+
+def commit(msg, *extra, cwd=None):
+    r = git("-c", "user.name=Personal Brain", "-c", "user.email=personal-brain@localhost", "-c", "commit.gpgsign=false",
+            "commit", "-q", *extra, "-m", msg, cwd=cwd)
+    if r.returncode != 0:
+        raise RuntimeError("git commit failed: %s" % (r.stderr or r.stdout).strip())
+
+
+def save_hand_edits():
+    """Commit edits an assistant made in the brain but didn't commit, so nothing gets mixed or lost."""
+    r = git("add", "-A")
+    if r.returncode != 0:
+        raise RuntimeError("git add failed in the brain: %s" % r.stderr.strip())
+    if git("diff", "--cached", "--name-only").stdout.strip():
+        commit("Save edits made outside the learner" + model_tag())
+
+
+def clear_stale_locks():
+    """A git process killed mid-write leaves index.lock behind, and git never removes it."""
+    for lock, max_age in ((BRAIN / ".git" / "worktrees" / WORK.name / "index.lock", 0),  # only the learner uses it
+                          (BRAIN / ".git" / "index.lock", 600)):
+        try:
+            if time.time() - lock.stat().st_mtime > max_age:
+                lock.unlink()
+                log("removed a stale %s" % lock)
+        except OSError:
+            pass
+
+
+def prepare_work():
+    """A scratch checkout of the brain at HEAD. The learner edits here, never the live brain."""
+    head = git("rev-parse", "HEAD").stdout.strip()
+    top = git("rev-parse", "--show-toplevel", cwd=WORK) if WORK.exists() else None
+    if top is not None and (top.returncode != 0 or os.path.realpath(top.stdout.strip()) != os.path.realpath(str(WORK))):
+        shutil.rmtree(str(WORK), ignore_errors=True)  # broken (e.g. the brain moved); it's scratch, so rebuild
+    if not (WORK / ".git").exists():
+        git("worktree", "prune")
+        r = git("worktree", "add", "-q", "--detach", str(WORK), head)
+        if r.returncode != 0:
+            raise RuntimeError("could not create the learner checkout: %s" % r.stderr.strip())
+    for args in (("reset", "-q", "--hard", head), ("clean", "-fdxq")):
+        r = git(*args, cwd=WORK)
+        if r.returncode != 0:
+            raise RuntimeError("could not reset the learner checkout: %s" % r.stderr.strip())
+
+
+def changed_paths(cwd):
+    """(status, path) for every change, including untracked and ignored files. Handles odd names and renames."""
+    r = git("-c", "core.quotePath=false", "status", "--porcelain", "-z", "-uall", "--ignored=matching", cwd=cwd)
+    if r.returncode != 0:  # a git failure must never read as "nothing changed"
+        raise RuntimeError("git status failed in %s: %s" % (cwd, r.stderr.strip()))
+    parts, i, rows = r.stdout.split("\0"), 0, []
+    while i < len(parts):
+        entry = parts[i]
+        i += 1
+        if len(entry) < 4:
+            continue
+        if entry[0] in "RC":
+            i += 1  # the next field is the old path
+        rows.append((entry[:2], entry[3:]))
+    return rows
+
+
+NOTE_RE = re.compile(r"^(?:index\.md|(?:projects|topics)/[^/]+\.md)$")  # the only files the brain holds
+
+
+def discard(rel):
+    """Put a path back to HEAD, or remove it if it's new. Never follows a symlink."""
+    path = WORK / rel.rstrip("/")
+    if git("cat-file", "-e", "HEAD:%s" % rel, cwd=WORK).returncode == 0:
+        if path.is_symlink() or path.is_dir():
+            path.unlink() if path.is_symlink() else shutil.rmtree(str(path))
+        git("checkout", "HEAD", "--", rel, cwd=WORK)
+    elif path.is_symlink() or path.is_file():
+        path.unlink()
+    elif path.is_dir():
+        shutil.rmtree(str(path))
+
+
+def guard_work():
+    """Drop newly added lines that look like secrets or unsafe instructions, and anything that isn't a note."""
+    notes = []
+    for code, rel in changed_paths(WORK):  # ignore files first, so nothing they hide skips the checks below
+        if Path(rel.rstrip("/")).name == ".gitignore":
+            discard(rel)
+            notes.append("removed %s (only notes belong in the brain)" % rel)
+    for code, rel in changed_paths(WORK):
+        path = WORK / rel
+        linked = path.is_symlink() or (path.is_file() and os.lstat(str(path)).st_nlink > 1)
+        if code == "!!" or not NOTE_RE.match(rel) or linked:
+            discard(rel)  # links could reach outside the brain; AGENTS.md would instruct the learner
+            notes.append("removed %s (only notes belong in the brain)" % rel)
+            continue
+        tracked = git("cat-file", "-e", "HEAD:%s" % rel, cwd=WORK).returncode == 0
+        if not path.is_file():
+            continue
+        old = git("show", "HEAD:%s" % rel, cwd=WORK).stdout.splitlines() if tracked else []
+        new = path.read_text(errors="replace").splitlines()
+        added = set()
+        for tag, _, _, j1, j2 in difflib.SequenceMatcher(None, old, new, autojunk=False).get_opcodes():
+            if tag in ("insert", "replace"):
+                added.update(range(j1, j2))
+        keep = [l for j, l in enumerate(new) if not (j in added and (SECRET_RE.search(l) or DANGER_RE.search(l)))]
+        if len(keep) != len(new):
+            write_text_atomic(path, "\n".join(keep) + "\n")
+            notes.append("dropped %d unsafe line(s) from %s" % (len(new) - len(keep), rel))
+            log("guard: %s" % notes[-1])
+    return notes
+
+
+def index_limit(cfg):
+    return int(cfg["context_char_limit"]) - len(CONTEXT_HEADER) - 400
+
+
+def guard_index(limit):
+    """index.md must stay loadable: keep it, and refuse growth past the context limit."""
+    path = WORK / "index.md"
+    old = git("show", "HEAD:index.md", cwd=WORK)
+    if old.returncode != 0:
+        return []
+    size = len(path.read_text(errors="replace")) if path.is_file() else -1
+    if size < 0 or (size > limit and size > len(old.stdout)):
+        git("checkout", "HEAD", "--", "index.md", cwd=WORK)
+        note = "kept the old index.md (%s)" % ("it was deleted" if size < 0 else
+                                               "the edit made it %d chars, over the %d limit" % (size, limit))
+        log("guard: " + note)
+        return [note]
+    return []
+
+
+def land(sha):
+    """Bring the learner's commit into the live brain (fast-forward, or merge if the brain moved on)."""
+    save_hand_edits()
+    if git("merge", "--ff-only", "-q", sha).returncode == 0:
+        return
+    r = git("-c", "user.name=Personal Brain", "-c", "user.email=personal-brain@localhost", "merge", "--no-edit", "-q", sha)
+    if r.returncode != 0:
+        git("merge", "--abort")
+        raise RuntimeError("could not merge the learner's change: %s" % (r.stderr or r.stdout).strip())
+
+
+def recent_evidence():
+    """Point to retained, completed digests. Surface brief excerpts from the recent ones."""
+    digests = [s.with_name("digest.md") for s in sorted(RUNS.glob("*/summary.json"), reverse=True)]
+    digests = [d for d in digests if d.is_file()]
+    refs = []
+    for digest in digests[:30]:
+        line = str(digest)
+        if len(refs) < 6:
+            rows = read_text(digest).splitlines()
+            quotes = [row for row in rows if row.startswith('{"user":')]
+            line += "\n" + "\n".join("  " + clip(row, 320) for row in quotes[-2:])
+        refs.append(line)
+    if len(digests) > 30:
+        refs.append("…and %d older digests (up to %d days back): search %s/*/digest.md with grep"
+                    % (len(digests) - 30, KEEP_DAYS, RUNS))
+    return "\n".join(refs) or "(none yet)"
+
+
+def process_batch(cfg, batch):
+    """Learn from one batch. Returns (outcome, sessions_to_put_back)."""
+    cursors = read_json(STATE / "cursors.json", {})
+    seen_all = read_json(STATE / "seen.json", {})
+    done_cursors, done_seen = {}, {}  # saved once the run succeeds (or had nothing to learn)
+    sections, included, later = [], [], []
+    budget = int(cfg["max_digest_chars"])
+    per_session = int(cfg["max_user_messages_per_session"])
+
+    for f, it in sorted(batch, key=lambda x: float(x[1].get("queued_at", 0))):  # oldest first
+        prov, tp = it.get("provider"), it.get("transcript_path")
+        parser = PARSERS.get(prov)
+        if not parser or not tp or not os.path.exists(tp):
+            log("skip %s %s: no parser or transcript" % (prov, tp))
+            continue
+        key = "%s:%s" % (prov, it.get("session_id"))
+        try:
+            entries, end, skip = parser(tp, int(cursors.get(tp, 0)))
+        except Exception as e:
+            log("parse failed %s: %r" % (tp, e))
+            continue
+        seen = list(seen_all.get(key, []))
+        pairs = [] if skip else new_pairs(entries, seen)
+        if skip:
+            log("skip %s: %s" % (key, skip))
+        if not pairs:
+            done_cursors[tp] = end
+            continue
+        remote = project_hint(it.get("cwd", ""))
+        total = len(pairs)
+        pairs = pairs[:per_session]  # oldest first: "the newest statement wins" needs newer ones to land last
+        text = render_session(len(sections) + 1, it, remote, pairs)
+        while len(text) > budget and len(pairs) > 1:
+            pairs = pairs[:-1]
+            text = render_session(len(sections) + 1, it, remote, pairs)
+        if len(text) > budget:
+            later.append((f, it))  # no room this run
+            continue
+        budget -= len(text)
+        sections.append(text)
+        complete = len(pairs) == total
+        # A trimmed session keeps its cursor: the included messages are marked seen,
+        # and the rest are picked up by the next run.
+        included.append((tp if complete else None, end, key, seen + [p[0] for p in pairs]))
+        if not complete:
+            later.append((f, it))
+
+    def save_progress(with_included):
+        for tp, end, key, seen in (included if with_included else []):
+            if tp:
+                done_cursors[tp] = end
+            done_seen[key] = seen[-400:] if tp else seen  # a trimmed session needs every hash until it's done
+        cursors.update(done_cursors)
+        seen_all.update(done_seen)
+        write_json_atomic(STATE / "cursors.json", cursors)
+        write_json_atomic(STATE / "seen.json", seen_all)
+
+    if not sections:
+        save_progress(False)
+        log("batch of %d session(s): no new human messages" % len(batch))
+        return "empty", later
+
+    run_id = datetime.now().strftime("%Y%m%d-%H%M%S-%f")
+    run_dir = RUNS / run_id
+    run_dir.mkdir(parents=True, exist_ok=True)
+    clear_stale_locks()
+    save_hand_edits()
+    prepare_work()
+    digest = "\n".join(sections)
+    skills = editable_skills(cfg) if re.search(r"\[ran skill/command|\bskills?\b", digest, re.I) else []
+    (run_dir / "digest.md").write_text(digest)
+    (run_dir / "skills.md").write_text("\n".join(
+        "- %s: %s\n  file: %s" % (s["name"], s["description"] or "(no description)", s["path"]) for s in skills)
+        or "(no skill signal in this batch)")
+    prompt = ((ENGINE / "learner_prompt.md").read_text()
+              .replace("{{DATE}}", datetime.now().strftime("%Y-%m-%d"))
+              .replace("{{BRAIN_DIR}}", str(WORK))
+              .replace("{{BRAIN_LISTING}}", brain_listing(WORK))
+              .replace("{{DIGEST_PATH}}", str(run_dir / "digest.md"))
+              .replace("{{HISTORY_REFS}}", recent_evidence())
+              .replace("{{SKILLS_PATH}}", str(run_dir / "skills.md"))
+              .replace("{{INDEX_LIMIT}}", str(index_limit(cfg)))
+              .replace("{{INDEX_SIZE}}", str(len(read_text(WORK / "index.md")))))
+    (run_dir / "prompt.md").write_text(prompt)
+
+    log("learner run %s: %d session(s)" % (run_id, len(sections)))
+    result = run_learner_model(cfg, prompt, run_dir)
+    notes = guard_work() + guard_index(index_limit(cfg))
+    try:
+        skill_changes = apply_skill_edits(result.get("skill_edits"), skills, run_id)
+        files = [p for _, p in changed_paths(WORK)]
+        if files or skill_changes:
+            title = clip(result.get("commit_title") or "Update memory", 72).replace("\n", " ")
+            lines = ["- %s: %s (%s)" % (c.get("path", "?"), c.get("what", ""), c.get("why", ""))
+                     for c in result.get("changes", [])]
+            lines += ["- skill description tuned: %s" % s for s in skill_changes]
+            lines += ["- guard: %s" % n for n in notes]
+            git("add", "-A", cwd=WORK)
+            provenance = model_tag(learner_model(run_dir, cfg), cfg["reasoning_effort"])
+            commit(title + "\n\n" + "\n".join(lines) + "\n\nlearner-run: %s" % run_id + provenance,
+                   *([] if files else ["--allow-empty"]), cwd=WORK)
+            land(git("rev-parse", "HEAD", cwd=WORK).stdout.strip())
+            log("committed: %s (%s)" % (title, ", ".join(files + ["skills"] * bool(skill_changes))))
+            outcome = "committed"
+        else:
+            log("learner run %s: no changes" % run_id)
+            outcome = "no-change"
+    except Exception:
+        restore_skills(run_id, quiet=True)
+        raise
+    write_json_atomic(run_dir / "summary.json", {"outcome": outcome, "files": files, "skills": skill_changes,
+                                                 "guard": notes, "result": result})
+    render_context(cfg)
+    save_progress(True)
+    return outcome, later
+
+
+KEEP_DAYS = 90
+
+
+def prune_runs(whole=30, failed=5):
+    """Digests back up "is this a repeated choice?" checks, so finished ones stay KEEP_DAYS days.
+    Bulky files go after the newest `whole` runs. Only the newest `failed` unfinished runs stay."""
+    try:
+        dirs = sorted((p for p in RUNS.iterdir() if p.is_dir()), reverse=True)
+    except OSError:
+        return
+    cutoff = (datetime.now() - timedelta(days=KEEP_DAYS)).strftime("%Y%m%d")
+    done = [p for p in dirs if (p / "summary.json").exists()]
+    for p in [p for p in dirs if p not in done][failed:] + [p for p in done if p.name[:8] < cutoff]:
+        shutil.rmtree(str(p), ignore_errors=True)
+    for p in done[whole:]:
+        for name in ("codex.log", "prompt.md", "skills.md"):
+            try:
+                (p / name).unlink()
+            except OSError:
+                pass
+
+
+def selfcheck():
+    """Once a day: put back hooks another tool removed, and re-trust ours in Codex (its trust follows position)."""
+    if time.time() - float(read_json(STATE / "selfcheck.json", {}).get("at", 0)) < 86400:
+        return
+    write_json_atomic(STATE / "selfcheck.json", {"at": time.time()})
+    try:
+        sys.path.insert(0, str(Path(__file__).resolve().parent))
+        import installer
+        fixed = installer.heal()
+        if fixed:
+            log("self-check repaired: %s" % ", ".join(fixed))
+        record_health(None, "setup")
+    except BaseException as e:  # the installer refuses with SystemExit
+        log("self-check failed: %r" % (e,))
+        record_health(e, "setup")
+
+
+def learn():
+    cfg = load_config()
+    if not cfg.get("enabled", True):
+        return
+    fresh_context(cfg)
+    while True:
+        fd = acquire_lock()
+        if fd is None:
+            return  # another learner is running and will drain the queue
+        try:
+            selfcheck()
+            while wait_for_quiet(cfg):
+                batch = claim_batch()
+                if not batch:
+                    break
+                try:
+                    outcome, later = process_batch(cfg, batch)
+                    if outcome != "empty":
+                        write_json_atomic(STATE / "last_run.json", {"at": time.time()})
+                        record_health()
+                    failed = False
+                except Exception as e:
+                    log("learner run failed: %r" % (e,))
+                    write_json_atomic(STATE / "last_run.json", {"at": time.time()})
+                    record_health(e)
+                    outcome, later, failed = "failed", batch, True
+                for f, it in batch:
+                    if any(f == lf for lf, _ in later):
+                        requeue(f, it, failed)
+                    else:
+                        f.unlink(missing_ok=True)
+                if outcome in ("committed", "no-change"):
+                    revive_parked()
+                prune_runs()
+        finally:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+            os.close(fd)
+        if not queue_files():
+            return  # nothing slipped in while the lock was being released
+
+
+# ---------- user commands ----------
+
+def cmd_status():
+    cfg = load_config()
+    print("Personal Brain: %s" % BRAIN)
+    print("enabled:  %s   model: %s" % (cfg.get("enabled"), cfg.get("model") or "Codex default"))
+    print("queued:   %d session(s)" % len(queue_files()))
+    fd = acquire_lock()
+    if fd is None:
+        print("learner:  running")
+    else:
+        os.close(fd)
+        print("learner:  idle")
+    h = read_json(HEALTH, {})
+    if h.get("failures"):
+        print("health:   %d failed run(s) in a row since %s: %s" % (h["failures"], h.get("since"), h.get("error")))
+    if h.get("setup"):
+        print("setup:    %s (run install)" % h["setup"])
+    parked = len(list(PARKED.glob("*.json"))) if PARKED.exists() else 0
+    if parked:
+        print("parked:   %d session(s), retried after the next good run" % parked)
+    last = read_json(STATE / "last_run.json", {}).get("at")
+    print("last run: %s" % (datetime.fromtimestamp(last).strftime("%Y-%m-%d %H:%M") if last else "never"))
+    print("\nrecent brain changes:")
+    print(git("log", "-8", "--format=  %h %ad %s  [%(trailers:key=Model,valueonly,separator=%x2C )]", "--date=format:%m-%d %H:%M").stdout.rstrip() or "  (none)")
+    print("\nlog tail:")
+    try:
+        print("".join(LOG.read_text().splitlines(True)[-8:]).rstrip())
+    except Exception:
+        print("  (empty)")
+
+
+def cmd_undo():
+    """Revert the newest learner change that hasn't been reverted yet, including tuned skills."""
+    out = git("log", "--format=%H%x1f%s%x1f%b%x1e").stdout
+    commits = [c.strip("\n").split("\x1f") for c in out.split("\x1e") if c.strip()]
+    reverted = set()
+    for c in commits:
+        reverted.update(re.findall(r"This reverts commit ([0-9a-f]{40})", c[2] if len(c) > 2 else ""))
+    target = None
+    for c in commits:
+        if len(c) > 2 and "learner-run:" in c[2] and c[0] not in reverted:
+            target = c
+            break
+    if not target:
+        print("No automatic change left to undo.")
+        return
+    sha_, subject, body = target
+    save_hand_edits()  # so a failed revert can never take uncommitted edits with it
+    r = git("revert", "--no-commit", sha_)
+    try:
+        if r.returncode != 0:
+            raise RuntimeError(r.stderr.strip())
+        commit('Revert "%s"\n\nThis reverts commit %s.' % (subject, sha_) + model_tag("none", "none"), "--allow-empty")
+    except RuntimeError:
+        git("revert", "--abort")
+        git("reset", "-q", "--merge")
+        print("Could not revert '%s' cleanly (a later change touched the same lines). Edit the brain by hand."
+              % subject)
+        sys.exit(1)
+    m = re.search(r"learner-run: (\S+)", body)
+    if m:
+        restore_skills(m.group(1))
+    render_context()
+    print("Reverted: %s" % subject)
+
+
+def main(argv):
+    if len(argv) < 2:
+        print(__doc__)
+        return 0
+    cmd = argv[1]
+    try:
+        if cmd == "hook":
+            event = argv[2] if len(argv) > 2 else ""
+            provider = argv[argv.index("--provider") + 1] if "--provider" in argv else "claude"
+            if event == "start":
+                hook_start(provider)
+            elif event == "stop":
+                hook_stop(provider)
+            return 0
+        if cmd == "learn":
+            learn()
+        elif cmd == "render":
+            render_context()
+        elif cmd == "status":
+            cmd_status()
+        elif cmd == "undo":
+            cmd_undo()
+        elif cmd in ("install", "uninstall"):
+            sys.path.insert(0, str(Path(__file__).resolve().parent))
+            import installer
+            return installer.main(cmd, argv[2:])
+        else:
+            print("unknown command: %s" % cmd)
+            return 2
+        return 0
+    except Exception as e:
+        log("%s failed: %r" % (cmd, e))
+        if cmd == "hook":
+            return 0  # hooks must never break the agent
+        raise
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))
