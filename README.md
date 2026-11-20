@@ -14,6 +14,12 @@ You only install the engine once per Mac user. The installer configures the prov
 
 You can start with one project. When you add another project in T3, tell the assistant where that project keeps its current documentation and which tools it uses. The learner can then put those pointers in a project note. Connect each service with your personal account when you need it.
 
+## Tune Brain
+
+In a T3 chat, say **“Tune Brain, when you write release notes for this project, put user-visible changes first.”** The assistant edits the relevant note immediately, saves a local Git commit with its model and reasoning effort, and refreshes the shared context. You can also use Tune Brain to correct or remove a rule.
+
+Codex, Claude Code, Cursor, and the Grok CLI use one installed skill. Each provider has a link to the same file. Start a new chat after installation to refresh the skill list. To add the skill to an existing installation, run `./setup` from the updated template.
+
 ## Check that it learns
 
 In a new chat, state a genuine preference. For example, “For this project, I prefer release notes with the user-visible changes first.” Let the assistant finish. The background learner waits for a quiet period (normally 45 seconds) and runs at most once every five minutes. Model processing takes additional time.

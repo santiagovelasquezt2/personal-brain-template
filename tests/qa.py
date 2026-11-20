@@ -42,6 +42,14 @@ E = H + "/engine/mind.py"
 B = H + "/brain"
 r = run(sys.executable, SRC + "/mind.py", "install", "--no-trust")
 check(r.returncode == 0, "install ok " + r.stderr[-300:])
+skill_paths = [Path(SBX) / home / "skills/tune-brain" for home in ("codex", ".", "cursor", "grok")]
+canonical_skill = Path(H) / "engine/skills/tune-brain/SKILL.md"
+check(canonical_skill.read_bytes() == (Path(SRC) / "skills/tune-brain/SKILL.md").read_bytes()
+      and all((path / "SKILL.md").samefile(canonical_skill) for path in skill_paths),
+      "all providers open one installed Tune Brain skill")
+reinstall = run(sys.executable, E, "install", "--no-trust")
+check(reinstall.returncode == 0 and all((path / "SKILL.md").samefile(canonical_skill) for path in skill_paths),
+      "reinstall from the installed engine preserves skill links")
 claude = json.load(open(SBX + "/claude.json"))
 check(claude["hooks"]["Stop"][0]["hooks"][0]["command"] == "/usr/bin/other", "foreign Claude Stop hook kept")
 check(oct(os.stat(SBX + "/claude.json").st_mode & 0o777) == "0o600", "settings mode kept")
@@ -137,7 +145,7 @@ check("hand edit not committed" in open(B + "/index.md").read(), "uncommitted ha
 tags = git("log", "-4", "--format=%s|%(trailers:key=Model,valueonly)")
 check("Save edits made outside the learner|unknown (effort unknown)" in tags, "untagged hand edit saved as Model: unknown")
 check("Fake learn|" in tags and "(effort " in tags.split("Fake learn|")[1].split("\n")[0], "learner commit tagged with its model and effort")
-check("Model: <model id> (effort <level>)" in open(H + "/state/context.md").read(), "context asks chat edits to tag their model")
+check(str(canonical_skill) in open(H + "/state/context.md").read(), "fresh chat instructions point to Tune Brain")
 head = git("rev-parse", "HEAD")
 r = run(sys.executable, E, "undo")
 check(("Reverted: Fake learn" in r.stdout and "Revert \"Fake learn\"" in git("log", "-1", "--format=%s"))
@@ -308,6 +316,8 @@ for name, extra in (("vendored", "LICENSE.txt"), ("mine", None)):
         open(sk2 + "/%s/%s" % (name, extra), "w").write("MIT")
 names = [s_["name"] for s_ in mind.editable_skills({"skill_roots": [sk2], "skill_exclude_markers": ["gstack"]})]
 check(names == ["mine"], "vendored skills excluded, own skill that mentions gstack kept: %s" % names)
+eligible = mind.editable_skills({"skill_roots": [str(skill_paths[0].parent)]})
+check(all(s["name"] != "tune-brain" for s in eligible), "the learner leaves the bundled skill under installer control")
 
 # ---- evidence retention: a quarter of finished digests, bulky files trimmed, few failed runs ----
 mind.RUNS = Path(SBX) / "prune-fixture"
@@ -378,7 +388,18 @@ check("- topics/new.md: the new topic" in ctx and "- pref 0" in ctx and len(ctx)
 open(B + "/index.md", "w").write(idx_before)
 subprocess.run(["git", "-C", B, "commit", "-qam", "restore"], env=env)
 
+# Another tool can replace a provider skill between setup and uninstall.
+foreign_skill = skill_paths[-1]
+foreign_skill.unlink()
+foreign_skill.mkdir()
+(foreign_skill / "SKILL.md").write_text("user-owned skill")
+conflict = run(sys.executable, SRC + "/mind.py", "install", "--no-trust")
+check(conflict.returncode != 0 and str(foreign_skill) in conflict.stderr,
+      "an unrelated skill with the same name prevents installation")
 r = run(sys.executable, SRC + "/mind.py", "uninstall")
+check(r.returncode == 0 and all(not os.path.lexists(path) for path in skill_paths[:-1])
+      and (foreign_skill / "SKILL.md").read_text() == "user-owned skill" and canonical_skill.exists(),
+      "uninstall removes exactly the owned provider links")
 claude = json.load(open(SBX + "/claude.json"))
 check(claude == {"hooks": {"Stop": [{"hooks": [{"type": "command", "command": "/usr/bin/other"}]}]}},
       "uninstall removed only our hooks")

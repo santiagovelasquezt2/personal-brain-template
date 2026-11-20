@@ -15,7 +15,9 @@ import mind
 
 MARKER = str(mind.ENGINE / "mind.py")  # identifies our hook entries
 PY = str(Path(sys.executable).resolve())
-ENGINE_FILES = ["mind.py", "installer.py", "learner_prompt.md", "learner_output.schema.json", "README.md"]
+TUNE_SKILL = Path("skills/tune-brain")
+ENGINE_FILES = ["mind.py", "installer.py", "learner_prompt.md", "learner_output.schema.json", "README.md",
+                TUNE_SKILL / "SKILL.md"]
 
 SEED_INDEX = """# Personal Brain
 
@@ -94,7 +96,9 @@ def install_files():
     src = Path(__file__).resolve().parent
     if src != mind.ENGINE.resolve():
         for name in ENGINE_FILES:
-            shutil.copy2(str(src / name), str(mind.ENGINE / name))
+            destination = mind.ENGINE / name
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(src / name, destination)
     cfg = mind.load_config()
     if not mind.CONFIG.exists() or not os.path.isabs(cfg["codex_bin"]) or not os.access(cfg["codex_bin"], os.X_OK):
         # first install, or codex moved: store absolute paths, since GUI apps start hooks with a bare PATH
@@ -386,15 +390,46 @@ def heal():
     return fixed
 
 
+def tune_skill_links():
+    homes = (mind.CODEX_HOME, mind.CLAUDE_SETTINGS.parent, mind.CURSOR_PROJECTS.parent, mind.GROK_HOME)
+    return [home / TUNE_SKILL for home in homes]
+
+
+def owns_skill_link(link):
+    return link.is_symlink() and link.readlink() == mind.ENGINE / TUNE_SKILL
+
+
+def check_skill_links():
+    for link in tune_skill_links():
+        if os.path.lexists(link) and not owns_skill_link(link):
+            raise SystemExit("A different skill already uses %s. Setup stopped before changing it." % link)
+
+
+def install_skill_links():
+    for link in tune_skill_links():
+        if not owns_skill_link(link):
+            link.parent.mkdir(parents=True, exist_ok=True)
+            link.symlink_to(mind.ENGINE / TUNE_SKILL, target_is_directory=True)
+
+
+def uninstall_skill_links():
+    for link in tune_skill_links():
+        if owns_skill_link(link):
+            link.unlink()
+
+
 def main(cmd, args):
     if cmd == "install":
+        check_skill_links()
         install_files()
+        install_skill_links()
         install_claude()
         install_codex(trust="--no-trust" not in args)
         install_cursor()
         install_grok()
         say("installed. New chats in Claude, Codex, Cursor and Grok will load the brain.")
     else:
+        uninstall_skill_links()
         uninstall_claude()
         uninstall_codex()
         uninstall_cursor()
