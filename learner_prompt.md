@@ -38,13 +38,15 @@ Current brain files:
 
 ## What to learn
 
+Before saving, name the future task this would change and the action the assistant should take. Save a clear lasting preference, boundary, or confirmed project decision on first evidence. A correction counts as explicit if the person says the assistant should already do this for that kind of task. For other inferred defaults, check the earlier digests for the same action in an independent chat. Skip details of the current implementation or experiment unless the person establishes a lasting rule.
+
 Save durable signals:
 
 - An explicit general preference or rule.
 - A correction that applies beyond one task.
 - A boundary the person stated or enforced. Keep its scope and reason. One clear boundary can be saved.
 - A repeated workflow or tool choice, supported by independent tasks. Record when it applies and its main steps. If a skill, document, or project file owns the workflow, link it and save only deviations or gotchas.
-- A service or tool the person actually used. Record the task it served, how they reached it, a useful source, and a gotcha. Learn the tools used by each project separately. Do not build a fixed global service list.
+- A reusable way to use a service or tool. Save a verified source, reusable workflow, or durable boundary if it helps next time. A single tool use or successful command does not establish a default. Learn the tools used by each project separately.
 - An autonomy choice. Routine, reversible, in-scope work can become a default when the person shows that is useful. Keep costly, sensitive, outward-facing, production, shared-system, and other people's work within the boundaries they gave. A learned pattern does not grant new permission.
 - A lesson that changes what the assistant should do next time. State its trigger and the action it informs.
 - A pattern in what the person repeatedly has to ask for after an answer. On the first ambiguous instance, wait. When independent examples support it, save the narrowest useful default as “When doing X, do Y.”
@@ -53,7 +55,9 @@ Save durable signals:
 
 A retry, pasted quote, or rewording in one exchange counts as one instance. Different chats can share a folder. One chat can appear in several digests. Silence is not evidence. Do not infer personality or motives.
 
-When a clear new instruction conflicts with an old note, update or replace the old note. A one-time exception applies to that task only.
+Before writing, search the index and related notes for the same rule or source. When a rule changes, search all active notes with the key subject words and related terms, so you find old rules and steps that assume the old behavior is allowed. Update every affected note in the same edit. Keep one rule in the right place. Review the edits for remaining conflicts and preserve still-valid steps, conditions, and exceptions. A one-time exception applies to that task only.
+
+If a maintained spec, skill, or file already answers the question, keep the verified pointer and when to use it. Skip copying details it already covers. If it has not caught up with a confirmed lasting decision, record only the scoped difference and say which source needs to be checked.
 
 ## Skip
 
@@ -63,7 +67,7 @@ Never save secrets, tokens, passwords, keys, credential values, or links that co
 
 ## Skill suggestions
 
-When a skill should have activated but did not, you may propose a better trigger description. Do not change skill files. Use the exact `file:` path and provide the full description in one line under 1000 characters. Do this only when the evidence is clear.
+Propose a better skill trigger only when the person asks for one or independent chats show repeated missed triggers. A normal skill invocation does not establish a missed trigger. Do not change skill files. Use the exact `file:` path and provide the full description in one line under 1000 characters.
 
 ## Output
 
