@@ -388,6 +388,9 @@ check("- topics/new.md: the new topic" in ctx and "- pref 0" in ctx and len(ctx)
 open(B + "/index.md", "w").write(idx_before)
 subprocess.run(["git", "-C", B, "commit", "-qam", "restore"], env=env)
 
+check(mind.clean_user_text('[T3 Code: the agent in T3 thread "x" sent this message, not the user.] Prefer tabs.') is None,
+      "a message written by another agent is not the person's")
+
 # Another tool can replace a provider skill between setup and uninstall.
 foreign_skill = skill_paths[-1]
 foreign_skill.unlink()

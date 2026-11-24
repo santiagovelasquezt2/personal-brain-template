@@ -423,6 +423,7 @@ SKIP_PREFIXES = (
     "<cross-session-message", "<side-sessions-event", "Background (from the session that started this one)",
     "Run the `continual-learning` skill now", "Briefly inform the user about the task result",
     "The beginning of the above subagent result", "<side_chat_boundary",
+    "[T3 Code: the agent in T3 thread",  # a brief or report from another agent, not the person
 )
 
 
