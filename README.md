@@ -24,7 +24,18 @@ Codex, Claude Code, Cursor, and the Grok CLI use one installed skill. Each provi
 
 The background learner can find useful patterns as you work. It waits for a quiet period (normally 45 seconds) and runs at most once every five minutes. Model processing takes additional time.
 
-Run `python3 ~/.personal-brain/engine/mind.py status`. Check the last run, recent commits, and log. Open a fresh chat about that project to try the preference. A completed run may make no change when the request is temporary or the preference is already known. Projects grow their own notes as evidence accumulates.
+Run `python3 ~/.personal-brain/engine/mind.py status`. Check the last run, the rules you had to repeat, recent commits, and log. Open a fresh chat about that project to try the preference. A completed run may make no change when the request is temporary or the preference is already known. Projects grow their own notes as evidence accumulates.
+
+## How it improves itself
+
+A memory that only grows stops working: the index fills up, rules repeat, and nobody knows if a saved rule is applied. Two parts of the engine handle this.
+
+- **Repeats.** When you ask again for something a saved rule already covers ("shorter please" when the brain says to be brief), the learner records a miss for that rule. At 3 misses it must fix the rule: rewrite it as a clear "When X: do Y", or move it into the index that every chat loads. A rewritten rule starts a fresh count. `mind.py status` lists the rules you had to repeat.
+- **Weekly cleanup.** Once a week, when the queue is empty, one run reads the whole brain. It merges duplicates, removes notes about finished work, moves rules to where they get loaded and keeps the index near 85% of its limit. It cannot weaken safety rules or boundaries, and a cleanup that removes more than 40% of the text is discarded. The first cleanup runs a week after installation. To run one now, use `python3 ~/.personal-brain/engine/mind.py cleanup`. `undo` reverts it.
+
+The cleanup uses the learner model at `high` effort. To give it a stronger model, add `cleanup_model` to your local config. Change the interval with `cleanup_days`.
+
+Keep your preferences in the brain only. If the same rules also live in `CLAUDE.md`, `AGENTS.md` or a Cursor rule, the copies drift apart and assistants follow whichever one they read first. Replace those copies with one line that points to `~/.personal-brain/brain/index.md`.
 
 ## Storage and controls
 
@@ -45,4 +56,4 @@ Chats use the provider you select in T3. The background learner runs Codex with 
 
 ## Test the engine
 
-Run `python3 tests/qa.py` from this directory. The suite uses a temporary home, synthetic chats, and a fake Codex executable. It exercises installation, provider input handling, learning, recovery, undo, and uninstallation without a model account.
+Run `python3 tests/qa.py` from this directory. The suite uses a temporary home, synthetic chats, and a fake Codex executable. It exercises installation, provider input handling, learning, repeat counting, the weekly cleanup, recovery, undo, and uninstallation without a model account.
