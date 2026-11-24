@@ -388,8 +388,40 @@ check("- topics/new.md: the new topic" in ctx and "- pref 0" in ctx and len(ctx)
 open(B + "/index.md", "w").write(idx_before)
 subprocess.run(["git", "-C", B, "commit", "-qam", "restore"], env=env)
 
+# ---- repeats: a rule the person had to ask for again is counted and reaches the learner at the limit ----
 check(mind.clean_user_text('[T3 Code: the agent in T3 thread "x" sent this message, not the user.] Prefer tabs.') is None,
       "a message written by another agent is not the person's")
+rule = "Prefer short answers that lead with the result"
+open(B + "/index.md", "a").write("- %s.\n" % rule)
+subprocess.run(["git", "-C", B, "commit", "-qam", "add rule"], env=env)
+for i in range(3):
+    add_msg("too long again, shorter please %d" % i)
+    learn("repeat", session="s8", FAKE_RULE="- " + rule)
+misses = list(json.load(open(H + "/state/misses.json")).values())
+check([m["count"] for m in misses] == [3] and misses[0]["rule"] == rule, "repeats counted once per run; a paraphrase is ignored: %s" % misses)
+add_msg("one more message")
+learn("none", session="s8")
+prompt = open(H + "/state/runs/%s/prompt.md" % sorted(os.listdir(H + "/state/runs"))[-1]).read()
+check(rule in prompt.split("Rules missed")[1].split("## Skill suggestions")[0], "a rule missed 3 times is sent to the learner to fix")
+check(rule in run(sys.executable, E, "status").stdout, "status shows the rules the person had to repeat")
+open(B + "/index.md", "w").write(open(B + "/index.md").read().replace(rule, "When a reply is longer than a screen: lead with the result"))
+subprocess.run(["git", "-C", B, "commit", "-qam", "rewrite rule"], env=env)
+check(mind.live_misses() == {}, "a rewritten rule starts a fresh count")
+
+# ---- weekly cleanup: starts a week after install, lands like a learner change, can't wipe the brain ----
+check(json.load(open(H + "/state/cleanup.json"))["at"] > 0 and "cleanup run" not in open(H + "/state/mind.log").read(),
+      "a new brain starts the cleanup clock instead of cleaning")
+size = lambda: sum(len(p.read_text()) for p in Path(B).rglob("*.md"))
+before, head = size(), git("rev-parse", "HEAD")
+run(sys.executable, E, "cleanup", extra={"FAKE_MODE": "wipe"})
+check(git("rev-parse", "HEAD") == head and size() == before and status() == "", "a cleanup that removes most of the brain is discarded")
+json.dump({"at": 1}, open(H + "/state/cleanup.json", "w"))
+add_msg("from now on keep this tidy")
+learn("note", session="s9", FAKE_NOTE="tidy")
+check(open(B + "/topics/notes.md").read().count("note tidy") == 2 and "cleanup committed" in open(H + "/state/mind.log").read()
+      and json.load(open(H + "/state/cleanup.json"))["at"] > 1, "a due cleanup runs after the queue is empty and lands in the brain")
+r = run(sys.executable, E, "undo")
+check("Reverted" in r.stdout and open(B + "/topics/notes.md").read().count("note tidy") == 1, "undo reverts the cleanup")
 
 # Another tool can replace a provider skill between setup and uninstall.
 foreign_skill = skill_paths[-1]

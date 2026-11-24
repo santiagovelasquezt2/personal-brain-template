@@ -33,7 +33,7 @@ if "codex_hooks" in args or "project_doc_max_bytes=0" not in args:
 out = args[args.index("-o") + 1]
 mode = os.environ.get("FAKE_MODE", "ok")
 sys.stdin.read()
-res = {"changed": True, "commit_title": "Fake learn", "changes": [], "skipped": [], "skill_edits": []}
+res = {"changed": True, "commit_title": "Fake learn", "changes": [], "skipped": [], "skill_edits": [], "repeats": []}
 print("model: synthetic-model\nuser")
 if mode == "guard":
     fake_token = "ghp_" + "x" * 36
@@ -67,6 +67,14 @@ elif mode == "bloat":
 elif mode == "note":
     os.makedirs("topics", exist_ok=True)
     open("topics/notes.md", "a").write("- note %s\n" % os.environ.get("FAKE_NOTE", "x"))
+elif mode == "repeat":  # one rule quoted from the brain, one paraphrase that must be ignored
+    res["repeats"] = [{"path": "index.md", "rule": os.environ["FAKE_RULE"], "evidence": "I had to ask again"},
+                      {"path": "index.md", "rule": "a paraphrase that is not in the file", "evidence": "x"}]
+elif mode == "wipe":
+    for root, _, names in os.walk("."):
+        for name in names:
+            if name.endswith(".md") and ".git" not in root:
+                open(os.path.join(root, name), "w").write("#\n")
 elif mode == "none":
     res = {"changed": False, "commit_title": "", "changes": [], "skipped": ["nothing"], "skill_edits": []}
 json.dump(res, open(out, "w"))

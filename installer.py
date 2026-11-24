@@ -16,7 +16,7 @@ import mind
 MARKER = str(mind.ENGINE / "mind.py")  # identifies our hook entries
 PY = str(Path(sys.executable).resolve())
 TUNE_SKILL = Path("skills/tune-brain")
-ENGINE_FILES = ["mind.py", "installer.py", "learner_prompt.md", "learner_output.schema.json", "README.md",
+ENGINE_FILES = ["mind.py", "installer.py", "learner_prompt.md", "cleanup_prompt.md", "learner_output.schema.json", "README.md",
                 TUNE_SKILL / "SKILL.md"]
 
 SEED_INDEX = """# Personal Brain

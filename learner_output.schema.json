@@ -59,6 +59,29 @@
           "why"
         ]
       }
+    },
+    "repeats": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "path": {
+            "type": "string"
+          },
+          "rule": {
+            "type": "string"
+          },
+          "evidence": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "path",
+          "rule",
+          "evidence"
+        ]
+      }
     }
   },
   "required": [
@@ -66,6 +89,7 @@
     "commit_title",
     "changes",
     "skipped",
-    "skill_edits"
+    "skill_edits",
+    "repeats"
   ]
 }

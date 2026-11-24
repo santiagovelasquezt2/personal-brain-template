@@ -47,6 +47,9 @@ WORK = STATE / "work"                  # scratch checkout the learner edits
 SKILL_BACKUPS = STATE / "skill-backups"
 PARKED = STATE / "parked"                # sessions that failed 3 runs, retried after the next good run
 HEALTH = STATE / "health.json"        # consecutive learner failures, surfaced to the assistants
+MISSES = STATE / "misses.json"        # rules the person had to repeat, counted per rule
+MISS_LIMIT = 3                        # at this many misses the learner must rewrite or promote the rule
+CLEANUP = STATE / "cleanup.json"      # when the last weekly cleanup ran
 
 CLAUDE_SETTINGS = Path(os.environ.get("PERSONAL_BRAIN_CLAUDE_SETTINGS") or Path(os.environ.get("CLAUDE_CONFIG_DIR") or HOME / ".claude") / "settings.json")
 CODEX_HOME = Path(os.environ.get("PERSONAL_BRAIN_CODEX_HOME") or os.environ.get("CODEX_HOME") or HOME / ".codex")
@@ -60,6 +63,9 @@ DEFAULTS = {
     "enabled": True,
     "model": None,
     "reasoning_effort": "medium",
+    "cleanup_model": None,            # the weekly cleanup rewrites the whole brain; name a stronger model here
+    "cleanup_effort": "high",
+    "cleanup_days": 7,
     "settle_seconds": 45,          # wait for a quiet moment so one burst of replies is one run
     "max_settle_seconds": 600,     # but never wait longer than this
     "min_interval_seconds": 300,   # at most one learner run per 5 minutes
@@ -1228,6 +1234,104 @@ def recent_evidence():
     return "\n".join(refs) or "(none yet)"
 
 
+def _norm(text):
+    return re.sub(r"\s+", " ", text).strip().lower()
+
+
+def live_misses():
+    """Missed rules that still exist as written. A rewritten or removed rule starts a fresh count."""
+    return {k: m for k, m in read_json(MISSES, {}).items() if _norm(m["rule"]) in _norm(read_text(BRAIN / m["path"]))}
+
+
+def record_misses(repeats, run_id):
+    """Count each rule the person had to repeat. A rule counts only if its quoted text is in the brain."""
+    misses = live_misses()
+    for r in repeats or []:
+        path, rule = str(r.get("path", "")), str(r.get("rule", "")).strip().lstrip("-* ")[:120].strip()
+        if not NOTE_RE.match(path) or len(rule) < 15 or _norm(rule) not in _norm(read_text(BRAIN / path)):
+            log("miss ignored (rule not found in %s): %s" % (path, clip(rule, 80)))
+            continue
+        m = misses.setdefault("%s|%s" % (path, _norm(rule)[:60]), {"path": path, "rule": rule, "count": 0, "examples": []})
+        if m.get("last_run") == run_id:
+            continue
+        m.update(count=m["count"] + 1, last_run=run_id, last=now_iso(),
+                 examples=(m["examples"] + [clip(redact(str(r.get("evidence", ""))), 200)])[-3:])
+        log("miss %d: %s: %s" % (m["count"], path, clip(rule, 80)))
+    write_json_atomic(MISSES, misses)
+
+
+def misses_report(minimum=1):
+    rows = sorted((m for m in live_misses().values() if m["count"] >= minimum), key=lambda m: -m["count"])
+    return "\n".join("- %d miss(es), %s: %s\n%s" % (m["count"], m["path"], m["rule"],
+                                                   "\n".join('    e.g. "%s"' % e for e in m["examples"]))
+                     for m in rows) or "(none)"
+
+
+def fill_prompt(name, cfg, **extra):
+    text = (ENGINE / name).read_text()
+    values = {"DATE": datetime.now().strftime("%Y-%m-%d"), "BRAIN_DIR": str(WORK), "BRAIN_LISTING": brain_listing(WORK),
+              "INDEX_LIMIT": str(index_limit(cfg)), "INDEX_SIZE": str(len(read_text(WORK / "index.md"))),
+              "MISS_LIMIT": str(MISS_LIMIT)}
+    values.update(extra)
+    for key, value in values.items():
+        text = text.replace("{{%s}}" % key, value)
+    return text
+
+
+def notes_size():
+    return sum(len(read_text(p)) for p in WORK.rglob("*.md") if ".git" not in p.parts)
+
+
+def cleanup(cfg):
+    """Weekly: a stronger model merges, prunes and moves rules across the whole brain."""
+    write_json_atomic(CLEANUP, {"at": time.time()})  # first, so a failing cleanup can't repeat every run
+    run_id = datetime.now().strftime("%Y%m%d-%H%M%S-%f")
+    run_dir = RUNS / run_id
+    run_dir.mkdir(parents=True, exist_ok=True)
+    clear_stale_locks()
+    save_hand_edits()
+    prepare_work()
+    before = notes_size()
+    prompt = fill_prompt("cleanup_prompt.md", cfg, MISSES=misses_report())
+    (run_dir / "prompt.md").write_text(prompt)
+    model = dict(cfg, model=cfg.get("cleanup_model") or cfg.get("model"), reasoning_effort=cfg["cleanup_effort"])
+    log("cleanup run %s (%s)" % (run_id, model["model"] or "Codex default"))
+    result = run_learner_model(model, prompt, run_dir)
+    notes = guard_work() + guard_index(index_limit(cfg))
+    if notes_size() < before * 0.6:  # a cleanup merges and prunes; it must not throw the memory away
+        for args in (("reset", "-q", "--hard"), ("clean", "-fdxq")):
+            git(*args, cwd=WORK)
+        notes.append("discarded the cleanup: it removed more than 40% of the brain")
+        log("guard: " + notes[-1])
+    files = [p for _, p in changed_paths(WORK)]
+    if files:
+        title = clip(result.get("commit_title") or "Clean up the brain", 72).replace("\n", " ")
+        lines = ["- %s: %s (%s)" % (c.get("path", "?"), c.get("what", ""), c.get("why", "")) for c in result.get("changes", [])]
+        lines += ["- guard: %s" % n for n in notes]
+        git("add", "-A", cwd=WORK)
+        commit(title + "\n\n" + "\n".join(lines) + "\n\nlearner-run: %s" % run_id
+               + model_tag(learner_model(run_dir, model), model["reasoning_effort"]), cwd=WORK)
+        land(git("rev-parse", "HEAD", cwd=WORK).stdout.strip())
+        log("cleanup committed: %s (%d -> %d chars; %s)" % (title, before, notes_size(), ", ".join(files)))
+    else:
+        log("cleanup run %s: no changes" % run_id)
+    write_json_atomic(run_dir / "summary.json", {"outcome": "cleanup", "files": files, "guard": notes, "result": result})
+    render_context(cfg)
+
+
+def cleanup_if_due(cfg):
+    last = read_json(CLEANUP, {}).get("at")
+    if last is None:  # a new brain has nothing to clean; start the clock
+        write_json_atomic(CLEANUP, {"at": time.time()})
+        return
+    if time.time() - float(last) < float(cfg["cleanup_days"]) * 86400:
+        return
+    try:
+        cleanup(cfg)
+    except Exception as e:
+        log("cleanup failed: %r" % (e,))
+
+
 def process_batch(cfg, batch):
     """Learn from one batch. Returns (outcome, sessions_to_put_back)."""
     cursors = read_json(STATE / "cursors.json", {})
@@ -1302,15 +1406,8 @@ def process_batch(cfg, batch):
     (run_dir / "skills.md").write_text("\n".join(
         "- %s: %s\n  file: %s" % (s["name"], s["description"] or "(no description)", s["path"]) for s in skills)
         or "(no skill signal in this batch)")
-    prompt = ((ENGINE / "learner_prompt.md").read_text()
-              .replace("{{DATE}}", datetime.now().strftime("%Y-%m-%d"))
-              .replace("{{BRAIN_DIR}}", str(WORK))
-              .replace("{{BRAIN_LISTING}}", brain_listing(WORK))
-              .replace("{{DIGEST_PATH}}", str(run_dir / "digest.md"))
-              .replace("{{HISTORY_REFS}}", recent_evidence())
-              .replace("{{SKILLS_PATH}}", str(run_dir / "skills.md"))
-              .replace("{{INDEX_LIMIT}}", str(index_limit(cfg)))
-              .replace("{{INDEX_SIZE}}", str(len(read_text(WORK / "index.md")))))
+    prompt = fill_prompt("learner_prompt.md", cfg, DIGEST_PATH=str(run_dir / "digest.md"), HISTORY_REFS=recent_evidence(),
+                         SKILLS_PATH=str(run_dir / "skills.md"), MISSES=misses_report(MISS_LIMIT))
     (run_dir / "prompt.md").write_text(prompt)
 
     log("learner run %s: %d session(s)" % (run_id, len(sections)))
@@ -1338,6 +1435,7 @@ def process_batch(cfg, batch):
     except Exception:
         restore_skills(run_id, quiet=True)
         raise
+    record_misses(result.get("repeats"), run_id)
     write_json_atomic(run_dir / "summary.json", {"outcome": outcome, "files": files, "skills": skill_changes,
                                                  "guard": notes, "result": result})
     render_context(cfg)
@@ -1418,6 +1516,7 @@ def learn():
                 if outcome in ("committed", "no-change"):
                     revive_parked()
                 prune_runs()
+            cleanup_if_due(cfg)
         finally:
             fcntl.flock(fd, fcntl.LOCK_UN)
             os.close(fd)
@@ -1448,6 +1547,8 @@ def cmd_status():
         print("parked:   %d session(s), retried after the next good run" % parked)
     last = read_json(STATE / "last_run.json", {}).get("at")
     print("last run: %s" % (datetime.fromtimestamp(last).strftime("%Y-%m-%d %H:%M") if last else "never"))
+    print("\nrules I had to repeat (rewritten at %d):" % MISS_LIMIT)
+    print(misses_report())
     print("\nrecent brain changes:")
     print(git("log", "-8", "--format=  %h %ad %s  [%(trailers:key=Model,valueonly,separator=%x2C )]", "--date=format:%m-%d %H:%M").stdout.rstrip() or "  (none)")
     print("\nlog tail:")
@@ -1510,6 +1611,12 @@ def main(argv):
             learn()
         elif cmd == "render":
             render_context()
+        elif cmd == "cleanup":
+            fd = acquire_lock()
+            if fd is None:
+                print("The learner is running; try again in a minute.")
+                return 1
+            cleanup(load_config())
         elif cmd == "status":
             cmd_status()
         elif cmd == "undo":
