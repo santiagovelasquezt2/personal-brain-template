@@ -50,6 +50,7 @@ HEALTH = STATE / "health.json"        # consecutive learner failures, surfaced t
 MISSES = STATE / "misses.json"        # rules the person had to repeat, counted per rule
 MISS_LIMIT = 3                        # at this many misses the learner must rewrite or promote the rule
 CLEANUP = STATE / "cleanup.json"      # when the last weekly cleanup ran
+MISS_HISTORY = STATE / "miss_history.jsonl"  # every miss, kept after its rule is rewritten, for the weekly review
 
 CLAUDE_SETTINGS = Path(os.environ.get("PERSONAL_BRAIN_CLAUDE_SETTINGS") or Path(os.environ.get("CLAUDE_CONFIG_DIR") or HOME / ".claude") / "settings.json")
 CODEX_HOME = Path(os.environ.get("PERSONAL_BRAIN_CODEX_HOME") or os.environ.get("CODEX_HOME") or HOME / ".codex")
@@ -1257,6 +1258,8 @@ def record_misses(repeats, run_id):
         m.update(count=m["count"] + 1, last_run=run_id, last=now_iso(),
                  examples=(m["examples"] + [clip(redact(str(r.get("evidence", ""))), 200)])[-3:])
         log("miss %d: %s: %s" % (m["count"], path, clip(rule, 80)))
+        with open(MISS_HISTORY, "a") as f:
+            f.write(json.dumps({"at": now_iso(), "path": path, "rule": rule, "evidence": m["examples"][-1]}) + "\n")
     write_json_atomic(MISSES, misses)
 
 
@@ -1265,6 +1268,43 @@ def misses_report(minimum=1):
     return "\n".join("- %d miss(es), %s: %s\n%s" % (m["count"], m["path"], m["rule"],
                                                    "\n".join('    e.g. "%s"' % e for e in m["examples"]))
                      for m in rows) or "(none)"
+
+
+def miss_history_report(days=30):
+    """Every miss in the window, oldest first. Shows whether a rewrite stopped the person asking again."""
+    since = (datetime.now() - timedelta(days=days)).strftime("%Y-%m-%d")
+    rows = [json.loads(line) for line in read_text(MISS_HISTORY).splitlines() if line.strip()]
+    return "\n".join('- %s, %s, %s: %s\n    the person said: "%s"' % (
+        r["at"][:10], r["path"],
+        "rule still as written" if _norm(r["rule"]) in _norm(read_text(BRAIN / r["path"])) else "rule rewritten since",
+        clip(r["rule"], 90), r["evidence"]) for r in rows if r["at"][:10] >= since) or "(none)"
+
+
+def note_use_report(days=7):
+    """Per assistant: in how many recent chats each branch note was opened. A note nobody opens does nothing."""
+    cutoff, opened = time.time() - days * 86400, re.compile(r"brain/((?:projects|topics)/[\w.-]+\.md)")
+    notes = sorted(str(p.relative_to(BRAIN)) for d in ("projects", "topics") for p in (BRAIN / d).glob("*.md"))
+    out = []
+    for name, root in (("Claude", CLAUDE_SETTINGS.parent / "projects"), ("Codex", CODEX_HOME / "sessions"),
+                       ("Cursor", CURSOR_PROJECTS), ("Grok", GROK_SESSIONS)):
+        chats, counts = 0, {}
+        for f in (root.rglob("*.jsonl") if root.exists() else ()):
+            try:
+                if f.stat().st_mtime < cutoff or "t3-cursor-text" in str(f):  # T3's title generator, not a chat
+                    continue
+                text = f.read_text(errors="ignore")
+            except Exception:
+                continue
+            if "You maintain a private personal brain" in text:  # the learner's own runs
+                continue
+            chats += 1
+            for n in set(opened.findall(text)):
+                counts[n] = counts.get(n, 0) + 1
+        if chats:
+            used = ", ".join("%s %d" % (n, counts[n]) for n in sorted(counts, key=lambda n: -counts[n]) if n in notes)
+            out.append("- %s, %d sessions. Opened: %s. Never opened: %s." % (
+                name, chats, used or "none", ", ".join(n for n in notes if n not in counts) or "none"))
+    return "\n".join(out) or "(no chats found)"
 
 
 def fill_prompt(name, cfg, **extra):
@@ -1292,7 +1332,8 @@ def cleanup(cfg):
     save_hand_edits()
     prepare_work()
     before = notes_size()
-    prompt = fill_prompt("cleanup_prompt.md", cfg, MISSES=misses_report())
+    prompt = fill_prompt("cleanup_prompt.md", cfg, MISSES=misses_report(), MISS_HISTORY=miss_history_report(),
+                         NOTE_USE=note_use_report())
     (run_dir / "prompt.md").write_text(prompt)
     model = dict(cfg, model=cfg.get("cleanup_model") or cfg.get("model"), reasoning_effort=cfg["cleanup_effort"])
     log("cleanup run %s (%s)" % (run_id, model["model"] or "Codex default"))
@@ -1549,6 +1590,10 @@ def cmd_status():
     print("last run: %s" % (datetime.fromtimestamp(last).strftime("%Y-%m-%d %H:%M") if last else "never"))
     print("\nrules I had to repeat (rewritten at %d):" % MISS_LIMIT)
     print(misses_report())
+    print("\nmisses in the last 30 days (kept after a rewrite):")
+    print(miss_history_report())
+    print("\nnotes opened in the last 7 days:")
+    print(note_use_report())
     print("\nrecent brain changes:")
     print(git("log", "-8", "--format=  %h %ad %s  [%(trailers:key=Model,valueonly,separator=%x2C )]", "--date=format:%m-%d %H:%M").stdout.rstrip() or "  (none)")
     print("\nlog tail:")

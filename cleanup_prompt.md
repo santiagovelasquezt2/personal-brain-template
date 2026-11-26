@@ -18,6 +18,20 @@ Each entry is a rule that exists and that an assistant still did not apply, with
 
 These are the best evidence of what is not working. For each one, find why and fix it: rewrite a goal as a trigger and a checkable action ("When X: do Y"), move a cross-project rule from a branch note into `index.md`, or fix a Map line that does not name the task where it was missed. Do not add capitals, "MANDATORY", or repetition.
 
+## Weekly review: did earlier fixes work?
+
+Every miss in the last 30 days, oldest first. "rule rewritten since" means the rule was changed after that miss:
+{{MISS_HISTORY}}
+
+Group these by what the person wanted, not by rule text. A theme that returns after its rule was rewritten shows that the rewrite did not work. For such a theme, do not polish the wording again. Describe the visible shape of a good reply, built from what the person keeps asking for: "tldr" means the reply must open with a 1–2 sentence summary, and "explain simply" means plain words in place of code names. A theme with no miss after its last rewrite is fixed; leave that rule alone.
+
+In how many chats each assistant opened each branch note in the last 7 days:
+{{NOTE_USE}}
+
+A note that is never opened does nothing. When a rarely opened note holds rules for work the person does often, or a rule in it was missed: put a one-line trigger with its 2–3 core rules under `## How I work` in `index.md`, and make its Map line name the task. Leave a note alone when the person did no such work that week.
+
+In `changes`, start the entry for `index.md` with one sentence that states which themes are fixed, which returned, and what you changed for them.
+
 ## What to do
 
 Read every file first. Then:

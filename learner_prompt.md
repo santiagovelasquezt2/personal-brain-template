@@ -81,6 +81,7 @@ Rules missed {{MISS_LIMIT}} or more times as they are written now:
 
 Fix every rule in that list during this run, even when the new messages hold no other signal. The rule exists and still fails, so a louder copy will fail too. Use the examples to find why:
 - If it states a goal ("aim for understanding"), rewrite it as a trigger and an action an assistant can check its own reply against: "When X: do Y."
+- If the rule was already rewritten once and missed again, a self-check ("make sure each point is clear") does not work. Describe the visible shape of a good reply instead, built from what the person keeps asking for: "tldr" means the reply must open with a 1–2 sentence summary, and "explain simply" means plain words in place of code names.
 - If it sits in a branch note that assistants did not open and it applies across projects, move it into `index.md`. Merge or move other bullets to make room.
 - If its Map line does not name the task where it was missed, fix the Map line.
 Keep the meaning. Do not add capitals, "MANDATORY", or repetition. A rewritten rule starts a fresh count.

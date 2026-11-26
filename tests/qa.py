@@ -407,6 +407,11 @@ check(rule in run(sys.executable, E, "status").stdout, "status shows the rules t
 open(B + "/index.md", "w").write(open(B + "/index.md").read().replace(rule, "When a reply is longer than a screen: lead with the result"))
 subprocess.run(["git", "-C", B, "commit", "-qam", "rewrite rule"], env=env)
 check(mind.live_misses() == {}, "a rewritten rule starts a fresh count")
+history = mind.miss_history_report()
+check(history.count("rule rewritten since") == 3 and "I had to ask again" in history, "misses stay in the history after a rewrite: %s" % history)
+os.makedirs(SBX + "/codex/sessions", exist_ok=True)
+open(SBX + "/codex/sessions/a.jsonl", "w").write('{"cmd": "cat %s/topics/notes.md"}' % B)
+check("Codex, 1 sessions. Opened: topics/notes.md 1." in mind.note_use_report(), "the note-use report counts opened notes: %s" % mind.note_use_report())
 
 # ---- weekly cleanup: starts a week after install, lands like a learner change, can't wipe the brain ----
 check(json.load(open(H + "/state/cleanup.json"))["at"] > 0 and "cleanup run" not in open(H + "/state/mind.log").read(),
