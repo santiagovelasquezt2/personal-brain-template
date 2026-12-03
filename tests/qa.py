@@ -52,6 +52,7 @@ check(reinstall.returncode == 0 and all((path / "SKILL.md").samefile(canonical_s
       "reinstall from the installed engine preserves skill links")
 claude = json.load(open(SBX + "/claude.json"))
 check(claude["hooks"]["Stop"][0]["hooks"][0]["command"] == "/usr/bin/other", "foreign Claude Stop hook kept")
+check(claude["hooks"]["UserPromptSubmit"][0]["hooks"][0]["command"].endswith("hook prompt"), "Claude prompt hook installed")
 check(oct(os.stat(SBX + "/claude.json").st_mode & 0o777) == "0o600", "settings mode kept")
 cfg = json.load(open(H + "/config.json"))
 check(set(cfg) == {"codex_bin", "extra_path"}, "config holds only overrides (no pinned model): %s" % sorted(cfg))
@@ -300,7 +301,7 @@ check(set(os.listdir(H + "/state/queue")) == before, "Grok started by another ag
 
 # ---- redaction ----
 row = mind.render_session(1, {"provider": "claude", "session_id": "r", "transcript_path": "x"}, "",
-                          [("h", "", 'config: {"api_key": "abcdefgh12345678", "client_secret": "zzzzzzzz9999"}', [])])
+                          [("h", "", 'config: {"api_key": "abcdefgh12345678", "client_secret": "zzzzzzzz9999"}', [], 0)])
 check("abcdefgh" not in row and "zzzzzzzz" not in row and all(json.loads(l) for l in row.splitlines()[1:]),
       "JSON secrets redacted before encoding, rows stay valid")
 check(mind.redact("SECRET_KEY=abcd1234efgh5678") == "[REDACTED]" and "abcdefgh1234" not in mind.redact("api_key: abcdefgh1234")
@@ -388,6 +389,17 @@ check("- topics/new.md: the new topic" in ctx and "- pref 0" in ctx and len(ctx)
 open(B + "/index.md", "w").write(idx_before)
 subprocess.run(["git", "-C", B, "commit", "-qam", "restore"], env=env)
 
+# ---- every reply: the reply rules are sent again next to each prompt (Claude) ----
+r = run(sys.executable, E, "hook", "prompt", input="{}")
+check(r.stdout.strip() == "", "the prompt hook is silent when the index has no Every reply section")
+kept = open(B + "/index.md").read()
+open(B + "/index.md", "w").write(kept.replace("## How I work", "## Every reply\n- Lead with the answer.\n\n## How I work", 1))
+out = json.loads(run(sys.executable, E, "hook", "prompt", input="{}").stdout)["hookSpecificOutput"]
+check(out["hookEventName"] == "UserPromptSubmit" and out["additionalContext"].endswith("- Lead with the answer.")
+      and "How I work" not in out["additionalContext"], "the prompt hook repeats only the Every reply rules")
+check(run(sys.executable, E, "hook", "prompt", input="{}", extra={"MIND_LEARNER": "1"}).stdout == "", "the prompt hook stays silent inside the learner")
+open(B + "/index.md", "w").write(kept)
+
 # ---- repeats: a rule the person had to ask for again is counted and reaches the learner at the limit ----
 check(mind.clean_user_text('[T3 Code: the agent in T3 thread "x" sent this message, not the user.] Prefer tabs.') is None,
       "a message written by another agent is not the person's")
@@ -403,7 +415,18 @@ add_msg("one more message")
 learn("none", session="s8")
 prompt = open(H + "/state/runs/%s/prompt.md" % sorted(os.listdir(H + "/state/runs"))[-1]).read()
 check(rule in prompt.split("Rules missed")[1].split("## Skill suggestions")[0], "a rule missed 3 times is sent to the learner to fix")
-check(rule in run(sys.executable, E, "status").stdout, "status shows the rules the person had to repeat")
+status_out = run(sys.executable, E, "status").stdout
+check(rule in status_out, "status shows the rules the person had to repeat")
+add_msg("here is a long answer", role="assistant")
+add_msg("too long again, shorter please, and one more")
+learn("repeat", session="s8", FAKE_RULE="- " + rule, FAKE_MESSAGE="a message that is not in this batch")
+check(json.load(open(H + "/state/misses.json")).popitem()[1]["count"] == 3, "a repeat whose message is not in the batch is not counted")
+replies = [json.loads(line) for line in open(H + "/state/replies.jsonl")]
+check(replies and replies[-1]["chars"] == len("here is a long answer") and replies[-1]["provider"] == "claude",
+      "each answered reply is logged with its length: %s" % replies[-1:])
+report = mind.outcome_report()
+check("By assistant: claude" in report and "Reply length in characters" in report, "the outcome report shows the miss rate: %s" % report)
+check("measured results, last 14 days" in run(sys.executable, E, "status").stdout, "status prints the measured results")
 open(B + "/index.md", "w").write(open(B + "/index.md").read().replace(rule, "When a reply is longer than a screen: lead with the result"))
 subprocess.run(["git", "-C", B, "commit", "-qam", "rewrite rule"], env=env)
 check(mind.live_misses() == {}, "a rewritten rule starts a fresh count")

@@ -135,6 +135,7 @@ def install_claude():
     hooks = data.setdefault("hooks", {})
     add_hook(hooks, "SessionStart", hook_cmd("start"), 10)
     add_hook(hooks, "Stop", hook_cmd("stop", "claude"), 10)
+    add_hook(hooks, "UserPromptSubmit", hook_cmd("prompt"), 5)
     backup(path)
     mind.write_json_atomic(path, data)
     say("Claude hooks set in %s" % path)
@@ -364,7 +365,7 @@ def heal():
     """Daily self-check from the learner: re-add hooks another tool dropped, re-trust ours in Codex.
     If no provider has our hooks, the user uninstalled on purpose, so leave everything alone."""
     files = {
-        "Claude": (mind.CLAUDE_SETTINGS, ("SessionStart", "Stop"), install_claude),
+        "Claude": (mind.CLAUDE_SETTINGS, ("SessionStart", "Stop", "UserPromptSubmit"), install_claude),
         "Codex": (mind.CODEX_HOME / "hooks.json", ("SessionStart", "Stop"), lambda: install_codex(trust=False)),
         "Cursor": (mind.CURSOR_PROJECTS.parent / "hooks.json", ("stop",), install_cursor),
     }

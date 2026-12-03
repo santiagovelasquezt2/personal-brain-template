@@ -68,8 +68,9 @@ elif mode == "note":
     os.makedirs("topics", exist_ok=True)
     open("topics/notes.md", "a").write("- note %s\n" % os.environ.get("FAKE_NOTE", "x"))
 elif mode == "repeat":  # one rule quoted from the brain, one paraphrase that must be ignored
-    res["repeats"] = [{"path": "index.md", "rule": os.environ["FAKE_RULE"], "evidence": "I had to ask again"},
-                      {"path": "index.md", "rule": "a paraphrase that is not in the file", "evidence": "x"}]
+    said = os.environ.get("FAKE_MESSAGE", "too long again, shorter please")
+    res["repeats"] = [{"path": "index.md", "rule": os.environ["FAKE_RULE"], "message": said, "evidence": "I had to ask again"},
+                      {"path": "index.md", "rule": "a paraphrase that is not in the file", "message": said, "evidence": "x"}]
 elif mode == "wipe":
     for root, _, names in os.walk("."):
         for name in names:

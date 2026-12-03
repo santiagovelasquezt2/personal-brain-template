@@ -72,6 +72,9 @@
           "rule": {
             "type": "string"
           },
+          "message": {
+            "type": "string"
+          },
           "evidence": {
             "type": "string"
           }
@@ -79,6 +82,7 @@
         "required": [
           "path",
           "rule",
+          "message",
           "evidence"
         ]
       }

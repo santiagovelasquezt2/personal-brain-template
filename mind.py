@@ -51,6 +51,7 @@ MISSES = STATE / "misses.json"        # rules the person had to repeat, counted 
 MISS_LIMIT = 3                        # at this many misses the learner must rewrite or promote the rule
 CLEANUP = STATE / "cleanup.json"      # when the last weekly cleanup ran
 MISS_HISTORY = STATE / "miss_history.jsonl"  # every miss, kept after its rule is rewritten, for the weekly review
+REPLIES = STATE / "replies.jsonl"        # one row per reply the person answered: the base that misses are measured against
 
 CLAUDE_SETTINGS = Path(os.environ.get("PERSONAL_BRAIN_CLAUDE_SETTINGS") or Path(os.environ.get("CLAUDE_CONFIG_DIR") or HOME / ".claude") / "settings.json")
 CODEX_HOME = Path(os.environ.get("PERSONAL_BRAIN_CODEX_HOME") or os.environ.get("CODEX_HOME") or HOME / ".codex")
@@ -298,6 +299,21 @@ def fresh_context(cfg=None):
 
 def in_cursor(payload):
     return bool(payload.get("cursor_version") or os.environ.get("CURSOR_VERSION"))
+
+
+EVERY_REPLY_RE = re.compile(r"^## Every reply[ \t]*\n(.*?)(?=^## |\Z)", re.S | re.M)
+
+
+def hook_prompt():
+    """Repeat the index's `## Every reply` rules next to each message. Rules at the session start fade in a long chat."""
+    read_stdin_json()
+    if os.environ.get("MIND_LEARNER") or not load_config().get("enabled", True):
+        return
+    found = EVERY_REPLY_RE.search(read_text(BRAIN / "index.md"))
+    rules = found.group(1).strip() if found else ""
+    if rules:
+        text = "Personal Brain, shape of this reply (the request itself takes priority):\n" + clip(rules, 800)
+        print(json.dumps({"hookSpecificOutput": {"hookEventName": "UserPromptSubmit", "additionalContext": text}}))
 
 
 def hook_start(provider):
@@ -799,7 +815,10 @@ def new_pairs(entries, seen):
         h = sha("%s\0%s" % (e.get("ts") or e.get("pos", ""), e["text"]))  # per message, so a repeat still counts
         if h not in seen:
             ai = re.sub(r"<oai-mem-citation>[\s\S]*?</oai-mem-citation>", "", prev_ai).strip()
-            pairs.append((h, clip(ai, 500, "tail") if ai else "", clip(e["text"], 2500), summarize_actions(acts)))
+            chars = len(ai)  # the full length is measured; only the digest copy is shortened
+            if len(ai) > 900:  # the opening shows whether the reply led with the answer; the end is what the person reacts to
+                ai = ai[:350] + " […] " + ai[-500:]
+            pairs.append((h, ai, clip(e["text"], 2500), summarize_actions(acts), chars))
         prev_ai, acts = "", []
     return pairs
 
@@ -810,7 +829,7 @@ def render_session(n, item, remote, pairs):
     head = "### Session %d: %s chat %s, folder %s%s\n" % (
         n, item["provider"], chat, item.get("cwd") or "?", (", git repo %s" % remote) if remote else "")
     lines = []  # redact before encoding: escaped quotes would hide "key": "value" secrets
-    for _, ai, user, acts in pairs:
+    for _, ai, user, acts, _ in pairs:
         if acts:
             lines.append(json.dumps({"ai_did": [redact(a) for a in acts]}, ensure_ascii=False))
         if ai:
@@ -1244,40 +1263,142 @@ def live_misses():
     return {k: m for k, m in read_json(MISSES, {}).items() if _norm(m["rule"]) in _norm(read_text(BRAIN / m["path"]))}
 
 
-def record_misses(repeats, run_id):
-    """Count each rule the person had to repeat. A rule counts only if its quoted text is in the brain."""
+def _letters(text):
+    return re.sub(r"[^a-z0-9]+", "", text.lower())
+
+
+def read_rows(path, since=""):
+    rows = []
+    for line in read_text(path).splitlines():
+        try:
+            row = json.loads(line)
+        except Exception:
+            continue
+        if (row.get("day") or row.get("at", ""))[:10] >= since:
+            rows.append(row)
+    return rows
+
+
+def record_replies(msgs):
+    """One row per reply the person answered. Misses are a share of these, so a fix can be judged by its rate."""
+    day = datetime.now().strftime("%Y-%m-%d")
+    with open(REPLIES, "a") as f:
+        for m in msgs:
+            if m["chars"]:
+                f.write(json.dumps({"day": day, "provider": m["provider"], "chat": m["chat"], "msg": m["msg"],
+                                    "chars": m["chars"]}) + "\n")
+
+
+def record_misses(repeats, run_id, msgs):
+    """Count each rule the person had to repeat, once per message. A repeat counts only if its message is in this
+    batch: the learner also reads older misses and must not count them a second time. Call this before the run's
+    edits land. A rule the run just rewrote is kept in the history, for the rate, but the miss happened under the
+    old wording, so it does not count against the new one."""
     misses = live_misses()
+    counted = {(r["path"], _norm(r["rule"]), r.get("msg")) for r in read_rows(MISS_HISTORY)}
     for r in repeats or []:
         path, rule = str(r.get("path", "")), str(r.get("rule", "")).strip().lstrip("-* ")[:120].strip()
-        if not NOTE_RE.match(path) or len(rule) < 15 or _norm(rule) not in _norm(read_text(BRAIN / path)):
+        ok = NOTE_RE.match(path) and len(rule) >= 15
+        old = ok and _norm(rule) in _norm(read_text(BRAIN / path))
+        if not old and not (ok and _norm(rule) in _norm(read_text(WORK / path))):
             log("miss ignored (rule not found in %s): %s" % (path, clip(rule, 80)))
             continue
-        m = misses.setdefault("%s|%s" % (path, _norm(rule)[:60]), {"path": path, "rule": rule, "count": 0, "examples": []})
-        if m.get("last_run") == run_id:
+        want = _letters(str(r.get("message", "")))
+        fits = [m for m in msgs if want and want in _letters(m["user"]) and (path, _norm(rule), m["msg"]) not in counted]
+        fits.sort(key=lambda m: not _letters(m["user"]).startswith(want))  # the message that starts with the quote wins
+        if not fits:
+            log("miss ignored (message not in this batch, or counted before): %s" % clip(str(r.get("message", "")), 80))
             continue
-        m.update(count=m["count"] + 1, last_run=run_id, last=now_iso(),
-                 examples=(m["examples"] + [clip(redact(str(r.get("evidence", ""))), 200)])[-3:])
-        log("miss %d: %s: %s" % (m["count"], path, clip(rule, 80)))
+        msg, evidence = fits[0], clip(redact(str(r.get("evidence", ""))), 200)
+        counted.add((path, _norm(rule), msg["msg"]))
+        if old:
+            m = misses.setdefault("%s|%s" % (path, _norm(rule)[:60]), {"path": path, "rule": rule, "count": 0, "examples": []})
+            m.update(count=m["count"] + 1, last_run=run_id, last=now_iso(), examples=(m["examples"] + [evidence])[-3:])
+        log("miss%s: %s: %s" % (" %d" % m["count"] if old else " (rule rewritten in this run)", path, clip(rule, 80)))
         with open(MISS_HISTORY, "a") as f:
-            f.write(json.dumps({"at": now_iso(), "path": path, "rule": rule, "evidence": m["examples"][-1]}) + "\n")
+            f.write(json.dumps({"at": now_iso(), "path": path, "rule": rule, "evidence": evidence, "run": run_id,
+                                "provider": msg["provider"], "chat": msg["chat"], "msg": msg["msg"],
+                                "chars": msg["chars"]}) + "\n")
     write_json_atomic(MISSES, misses)
 
 
 def misses_report(minimum=1):
     rows = sorted((m for m in live_misses().values() if m["count"] >= minimum), key=lambda m: -m["count"])
-    return "\n".join("- %d miss(es), %s: %s\n%s" % (m["count"], m["path"], m["rule"],
-                                                   "\n".join('    e.g. "%s"' % e for e in m["examples"]))
+    replies = read_rows(REPLIES)
+
+    def since(m):
+        """When this wording was written, and how many replies the person answered from that day on."""
+        day = git("log", "--reverse", "--format=%ad", "--date=short", "-S", m["rule"], "--", m["path"]).stdout[:10]
+        return " in %d replies since this wording was written on %s" % (sum(r["day"] >= day for r in replies), day) if day else ""
+    return "\n".join("- %d miss(es)%s, %s: %s\n%s" % (m["count"], since(m), m["path"], m["rule"],
+                                                     "\n".join('    e.g. "%s"' % e for e in m["examples"]))
                      for m in rows) or "(none)"
 
 
 def miss_history_report(days=30):
     """Every miss in the window, oldest first. Shows whether a rewrite stopped the person asking again."""
     since = (datetime.now() - timedelta(days=days)).strftime("%Y-%m-%d")
-    rows = [json.loads(line) for line in read_text(MISS_HISTORY).splitlines() if line.strip()]
-    return "\n".join('- %s, %s, %s: %s\n    the person said: "%s"' % (
+    return "\n".join('- %s, %s, %s: %s\n    the person said: "%s"%s' % (
         r["at"][:10], r["path"],
         "rule still as written" if _norm(r["rule"]) in _norm(read_text(BRAIN / r["path"])) else "rule rewritten since",
-        clip(r["rule"], 90), r["evidence"]) for r in rows if r["at"][:10] >= since) or "(none)"
+        clip(r["rule"], 90), r["evidence"],
+        " (%s reply of %s characters, run %s)" % (r.get("provider"), r.get("chars"), r["run"]) if r.get("run") else "")
+        for r in read_rows(MISS_HISTORY, since)) or "(none)"
+
+
+def _middle(values):
+    """Median with the middle half, so one very long reply does not set the number."""
+    v = sorted(values)
+    return "%d (%d–%d), n=%d" % (v[len(v) // 2], v[len(v) // 4], v[(3 * len(v)) // 4], len(v)) if v else "no data"
+
+
+def outcome_report(days=14):
+    """Measured results: how often the person had to ask again, and how the replies they accepted differ."""
+    since = (datetime.now() - timedelta(days=days)).strftime("%Y-%m-%d")
+    rows = read_rows(REPLIES, since)
+    if not rows:
+        return "(no measurements yet)"
+    missed = {r.get("msg") for r in read_rows(MISS_HISTORY, since)}
+    by_day, by_tool, lengths, last = {}, {}, {"missed": [], "accepted": [], "other": []}, {}
+    for r in rows:
+        miss = r["msg"] in missed
+        for table, key in ((by_day, r["day"]), (by_tool, r["provider"])):
+            n = table.setdefault(key, [0, 0])
+            n[0] += miss
+            n[1] += 1
+        # "accepted" is the next reply in the same chat after a miss, when the person did not push back again
+        lengths["missed" if miss else "accepted" if last.get(r["chat"]) else "other"].append(r["chars"])
+        last[r["chat"]] = miss
+
+    def share(n):
+        return "%d of %d (%d%%)" % (n[0], n[1], round(100 * n[0] / n[1]))
+    changes = git("log", "--since=%s" % since, "-12", "--format=- %ad %s", "--date=short", "--", "index.md").stdout.strip()
+    return "\n".join([
+        "Replies the person answered, and how many made them ask again (a miss):",
+        "\n".join("- %s: %s" % (d, share(by_day[d])) for d in sorted(by_day)),
+        "By assistant: " + "; ".join("%s %s" % (t, share(by_tool[t])) for t in sorted(by_tool)),
+        "Reply length in characters, median (middle half): missed %s; accepted right after a miss %s; all other replies %s"
+        % tuple(_middle(lengths[k]) for k in ("missed", "accepted", "other")),
+        "Changes to index.md in this window, newest first:", changes or "- none"])
+
+
+def week_messages(run_dir, days=7):
+    """Everything the person said in the window, one block per chat, for the weekly review of recurring requests."""
+    since, chats, seen = (datetime.now() - timedelta(days=days)).strftime("%Y%m%d"), {}, set()
+    for s in sorted(RUNS.glob("*/summary.json")):
+        if s.parent.name[:8] < since:
+            continue
+        head = None
+        for row in read_text(s.with_name("digest.md")).splitlines():
+            if row.startswith("### Session "):
+                head = row.split(": ", 1)[-1]
+            elif row.startswith('{"user":') and head and (head, row) not in seen:
+                seen.add((head, row))
+                chats.setdefault(head, []).append(clip(row, 600))
+    text = "\n\n".join("### %s\n%s" % (h, "\n".join(rows)) for h, rows in chats.items())
+    path = run_dir / "week.md"
+    path.write_text(text[-150000:] or "(no messages)")
+    return str(path)
 
 
 def note_use_report(days=7):
@@ -1332,8 +1453,10 @@ def cleanup(cfg):
     save_hand_edits()
     prepare_work()
     before = notes_size()
+    cutoff = (datetime.now() - timedelta(days=KEEP_DAYS)).strftime("%Y-%m-%d")
+    write_text_atomic(REPLIES, "".join(json.dumps(r) + "\n" for r in read_rows(REPLIES, cutoff)))
     prompt = fill_prompt("cleanup_prompt.md", cfg, MISSES=misses_report(), MISS_HISTORY=miss_history_report(),
-                         NOTE_USE=note_use_report())
+                         NOTE_USE=note_use_report(), OUTCOMES=outcome_report(30), WEEK_PATH=week_messages(run_dir))
     (run_dir / "prompt.md").write_text(prompt)
     model = dict(cfg, model=cfg.get("cleanup_model") or cfg.get("model"), reasoning_effort=cfg["cleanup_effort"])
     log("cleanup run %s (%s)" % (run_id, model["model"] or "Codex default"))
@@ -1378,7 +1501,7 @@ def process_batch(cfg, batch):
     cursors = read_json(STATE / "cursors.json", {})
     seen_all = read_json(STATE / "seen.json", {})
     done_cursors, done_seen = {}, {}  # saved once the run succeeds (or had nothing to learn)
-    sections, included, later = [], [], []
+    sections, included, later, msgs = [], [], [], []
     budget = int(cfg["max_digest_chars"])
     per_session = int(cfg["max_user_messages_per_session"])
 
@@ -1413,6 +1536,8 @@ def process_batch(cfg, batch):
             continue
         budget -= len(text)
         sections.append(text)
+        chat = sha(it.get("session_id") or tp)
+        msgs += [{"chat": chat, "provider": prov, "msg": p[0], "user": redact(p[2]), "chars": p[4]} for p in pairs]
         complete = len(pairs) == total
         # A trimmed session keeps its cursor: the included messages are marked seen,
         # and the rest are picked up by the next run.
@@ -1448,12 +1573,14 @@ def process_batch(cfg, batch):
         "- %s: %s\n  file: %s" % (s["name"], s["description"] or "(no description)", s["path"]) for s in skills)
         or "(no skill signal in this batch)")
     prompt = fill_prompt("learner_prompt.md", cfg, DIGEST_PATH=str(run_dir / "digest.md"), HISTORY_REFS=recent_evidence(),
-                         SKILLS_PATH=str(run_dir / "skills.md"), MISSES=misses_report(MISS_LIMIT))
+                         SKILLS_PATH=str(run_dir / "skills.md"), MISSES=misses_report(MISS_LIMIT),
+                         MISS_HISTORY=miss_history_report(7), OUTCOMES=outcome_report())
     (run_dir / "prompt.md").write_text(prompt)
 
     log("learner run %s: %d session(s)" % (run_id, len(sections)))
     result = run_learner_model(cfg, prompt, run_dir)
     notes = guard_work() + guard_index(index_limit(cfg))
+    record_misses(result.get("repeats"), run_id, msgs)  # before the edits land: a miss belongs to the old wording
     try:
         skill_changes = apply_skill_edits(result.get("skill_edits"), skills, run_id)
         files = [p for _, p in changed_paths(WORK)]
@@ -1476,7 +1603,7 @@ def process_batch(cfg, batch):
     except Exception:
         restore_skills(run_id, quiet=True)
         raise
-    record_misses(result.get("repeats"), run_id)
+    record_replies(msgs)
     write_json_atomic(run_dir / "summary.json", {"outcome": outcome, "files": files, "skills": skill_changes,
                                                  "guard": notes, "result": result})
     render_context(cfg)
@@ -1590,6 +1717,8 @@ def cmd_status():
     print("last run: %s" % (datetime.fromtimestamp(last).strftime("%Y-%m-%d %H:%M") if last else "never"))
     print("\nrules I had to repeat (rewritten at %d):" % MISS_LIMIT)
     print(misses_report())
+    print("\nmeasured results, last 14 days:")
+    print(outcome_report())
     print("\nmisses in the last 30 days (kept after a rewrite):")
     print(miss_history_report())
     print("\nnotes opened in the last 7 days:")
@@ -1651,6 +1780,8 @@ def main(argv):
                 hook_start(provider)
             elif event == "stop":
                 hook_stop(provider)
+            elif event == "prompt":
+                hook_prompt()
             return 0
         if cmd == "learn":
             learn()
