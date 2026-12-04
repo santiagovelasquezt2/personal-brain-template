@@ -39,7 +39,28 @@ if "codex_hooks" in args or "project_doc_max_bytes=0" not in args:
     sys.exit("bad flags: %s" % args)
 out = args[args.index("-o") + 1]
 mode = os.environ.get("FAKE_MODE", "ok")
-sys.stdin.read()
+prompt = sys.stdin.read()
+if args[args.index("--output-schema") + 1].endswith("replay_output.schema.json"):
+    # the replay judge: rules that ask for short replies pick the shorter one, rules that ask for detail the longer one
+    import re
+    print("model: synthetic-judge\nuser")
+    if os.environ.get("FAKE_JUDGE") == "fail":
+        sys.exit(1)
+    rules = prompt.split("<rules>", 1)[1].split("</rules>", 1)[0].lower()
+    picks = []
+    for case in json.loads(prompt.split("<cases>", 1)[1].split("</cases>", 1)[0]):
+        a, b = case["reply_A_chars"], case["reply_B_chars"]
+        if re.search(r"\bshort", rules):
+            pick = "A" if a <= b else "B"
+        elif re.search(r"\bdetail", rules):
+            pick = "A" if a >= b else "B"
+        else:
+            pick = "A"
+        picks.append({"case": case["case"], "pick": pick, "why": "fake"})
+    with open(os.path.join(brain_root, "judge_calls"), "a") as f:
+        f.write("call\n")
+    json.dump({"picks": picks}, open(out, "w"))
+    sys.exit(0)
 res = {"changed": True, "commit_title": "Fake learn", "changes": [], "skipped": [], "skill_edits": [], "repeats": []}
 print("model: synthetic-model\nuser")
 if mode == "guard":
@@ -78,6 +99,12 @@ elif mode == "repeat":  # one rule quoted from the brain, one paraphrase that mu
     said = os.environ.get("FAKE_MESSAGE", "too long again, shorter please")
     res["repeats"] = [{"path": "index.md", "rule": os.environ["FAKE_RULE"], "message": said, "evidence": "I had to ask again"},
                       {"path": "index.md", "rule": "a paraphrase that is not in the file", "message": said, "evidence": "x"}]
+elif mode == "rewrite":  # rewrite a rule in index.md, and optionally add an unrelated note
+    text = open("index.md").read()
+    open("index.md", "w").write(text.replace(os.environ["FAKE_FIND"], os.environ["FAKE_REPLACE"]))
+    if os.environ.get("FAKE_EXTRA"):
+        os.makedirs("topics", exist_ok=True)
+        open("topics/extra.md", "w").write("# Extra\n- %s\n" % os.environ["FAKE_EXTRA"])
 elif mode == "wipe":
     for root, _, names in os.walk("."):
         for name in names:

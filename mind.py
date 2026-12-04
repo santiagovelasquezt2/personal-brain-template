@@ -15,7 +15,8 @@ Flow:
   reply ends    -> `hook stop`   queues the session and starts the learner. Never blocks.
   learner       -> `learn`       reads only new human messages, runs a headless Codex
                                  job that edits the brain (and skill descriptions),
-                                 then commits the change to git.
+                                 then commits the change to git. A change to the rules must first score no
+                                 worse on saved misses (replay.py); the weekly cleanup is gated the same way.
 
 Python 3.9 standard library only, so it runs on macOS's /usr/bin/python3.
 """
@@ -82,6 +83,8 @@ DEFAULTS = {
     "cleanup_model": None,            # the weekly cleanup rewrites the whole brain; name a stronger model here
     "cleanup_effort": "high",
     "cleanup_days": 7,
+    "replay_model": None,             # the judge that replays saved misses before a rule change lands
+    "replay_effort": "low",
     "settle_seconds": 45,          # wait for a quiet moment so one burst of replies is one run
     "max_settle_seconds": 600,     # but never wait longer than this
     "min_interval_seconds": 300,   # at most one learner run per 5 minutes
@@ -1116,11 +1119,11 @@ def new_pairs(entries, seen):
             continue
         h = sha("%s\0%s" % (e.get("ts") or e.get("pos", ""), e["text"]))  # per message, so a repeat still counts
         if h not in seen:
-            ai = re.sub(r"<oai-mem-citation>[\s\S]*?</oai-mem-citation>", "", prev_ai).strip()
+            ai = full = re.sub(r"<oai-mem-citation>[\s\S]*?</oai-mem-citation>", "", prev_ai).strip()
             chars = len(ai)  # the full length is measured; only the digest copy is shortened
             if len(ai) > 900:  # the opening shows whether the reply led with the answer; the end is what the person reacts to
                 ai = ai[:350] + " […] " + ai[-500:]
-            pairs.append((h, ai, clip(e["text"], 2500), summarize_actions(acts), chars))
+            pairs.append((h, ai, clip(e["text"], 2500), summarize_actions(acts), chars, full))
         prev_ai, acts = "", []
     return pairs
 
@@ -1131,7 +1134,7 @@ def render_session(n, item, remote, pairs):
     head = "### Session %d: %s chat %s, folder %s%s\n" % (
         n, item["provider"], chat, item.get("cwd") or "?", (", git repo %s" % remote) if remote else "")
     lines = []  # redact before encoding: escaped quotes would hide "key": "value" secrets
-    for _, ai, user, acts, _ in pairs:
+    for _, ai, user, acts in (p[:4] for p in pairs):
         if acts:
             lines.append(json.dumps({"ai_did": [redact(a) for a in acts]}, ensure_ascii=False))
         if ai:
@@ -1342,6 +1345,10 @@ def codex_path(cfg):
 
 
 def run_learner_model(cfg, prompt_text, run_dir):
+    return run_codex(cfg, prompt_text, run_dir, ENGINE / "learner_output.schema.json", WORK, "workspace-write")
+
+
+def run_codex(cfg, prompt_text, run_dir, schema, cwd, sandbox):
     cmd = [
         codex_path(cfg), "exec",
         *(["-m", cfg["model"]] if cfg.get("model") else []),
@@ -1350,14 +1357,14 @@ def run_learner_model(cfg, prompt_text, run_dir):
         "-c", "project_doc_max_bytes=0",  # never read AGENTS.md files as instructions
         "--disable", "hooks",  # the user's Codex hooks must not run inside the learner
         "--ignore-user-config", "--ephemeral", "--skip-git-repo-check",
-        "-s", "workspace-write", "-C", str(WORK),
-        "--output-schema", str(ENGINE / "learner_output.schema.json"),
+        "-s", sandbox, "-C", str(cwd),
+        "--output-schema", str(schema),
         "-o", str(run_dir / "result.json"),
         "--color", "never", "-",
     ]
     with open(run_dir / "codex.log", "w") as lf:
         proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=lf, stderr=subprocess.STDOUT, text=True,
-                                env=child_env(cfg), cwd=str(WORK), start_new_session=True)
+                                env=child_env(cfg), cwd=str(cwd), start_new_session=True)
         try:
             proc.communicate(prompt_text, timeout=int(cfg["learner_timeout_seconds"]))
         except subprocess.TimeoutExpired:
@@ -1597,7 +1604,8 @@ def record_misses(repeats, run_id, msgs):
     batch: the learner also reads older misses and must not count them a second time. Call this before the run's
     edits land. A rule the run just rewrote is kept in the history, for the rate, but the miss happened under the
     old wording, so it does not count against the new one."""
-    misses = live_misses()
+    import replay
+    misses, missed = live_misses(), set()
     counted = {(r["path"], _norm(r["rule"]), r.get("msg")) for r in read_rows(MISS_HISTORY)}
     for r in repeats or []:
         path, rule = str(r.get("path", "")), str(r.get("rule", "")).strip().lstrip("-* ")[:120].strip()
@@ -1614,6 +1622,8 @@ def record_misses(repeats, run_id, msgs):
             continue
         msg, evidence = fits[0], clip(redact(str(r.get("evidence", ""))), 200)
         counted.add((path, _norm(rule), msg["msg"]))
+        missed.add(msg["msg"])
+        replay.add_case(path, rule, msg, evidence)
         if old:
             m = misses.setdefault("%s|%s" % (path, _norm(rule)[:60]), {"path": path, "rule": rule, "count": 0, "examples": []})
             m.update(count=m["count"] + 1, last_run=run_id, last=now_iso(), examples=(m["examples"] + [evidence])[-3:])
@@ -1623,6 +1633,8 @@ def record_misses(repeats, run_id, msgs):
                                 "provider": msg["provider"], "chat": msg["chat"], "msg": msg["msg"],
                                 "chars": msg["chars"]}) + "\n")
     write_json_atomic(MISSES, misses)
+    replay.complete_cases(msgs, missed)
+    return missed
 
 
 def misses_report(minimum=1):
@@ -1757,6 +1769,26 @@ def notes_size():
     return sum(len(read_text(p)) for p in WORK.rglob("*.md") if ".git" not in p.parts)
 
 
+def replay_guard(cfg, run_dir, whole):
+    """Replay saved misses against the old and new rules. A worse score keeps the old rules: the changed rule files
+    for a learner run, the whole cleanup when `whole`."""
+    import replay
+    changed = [p for _, p in changed_paths(WORK)]
+    verdict, note, judged = replay.gate(cfg, run_dir, changed)
+    if verdict == "skip":
+        return []
+    log("replay %s: %s" % (verdict, note))
+    if verdict == "pass":
+        return ["replay: " + note]
+    if whole:
+        for args in (("reset", "-q", "--hard"), ("clean", "-fdxq")):
+            git(*args, cwd=WORK)
+        return ["discarded the cleanup: " + note]
+    for rel in judged:
+        discard(rel)
+    return ["kept the old %s: %s" % (", ".join(judged), note)]
+
+
 def cleanup(cfg):
     """Weekly: a stronger model merges, prunes and moves rules across the whole brain."""
     write_json_atomic(CLEANUP, {"at": time.time()})  # first, so a failing cleanup can't repeat every run
@@ -1777,10 +1809,14 @@ def cleanup(cfg):
     log("cleanup run %s (%s)" % (run_id, model["model"] or "Codex default"))
     result = run_learner_model(model, prompt, run_dir)
     notes = guard_work() + guard_index(index_limit(cfg))
-    if notes_size() < before * 0.6:  # a cleanup merges and prunes; it must not throw the memory away
+    notes += replay_guard(cfg, run_dir, whole=True)
+    import replay
+    if (not notes or "discarded" not in notes[-1]) and len(replay.ready_cases()) < replay.MIN_CASES \
+            and notes_size() < before * 0.6:  # until enough misses are saved to replay, a size floor stands in
         for args in (("reset", "-q", "--hard"), ("clean", "-fdxq")):
             git(*args, cwd=WORK)
-        notes.append("discarded the cleanup: it removed more than 40% of the brain")
+        notes.append("discarded the cleanup: it removed more than 40%% of the brain, and fewer than %d misses "
+                     "are saved to replay" % replay.MIN_CASES)
         log("guard: " + notes[-1])
     files = [p for _, p in changed_paths(WORK)]
     if files:
@@ -1859,7 +1895,11 @@ def process_batch(cfg, batch):
         budget -= len(text)
         sections.append(text)
         chat = sha(it.get("session_id") or tp)
-        msgs += [{"chat": chat, "provider": prov, "msg": p[0], "user": redact(p[2]), "chars": p[4]} for p in pairs]
+        asked = ""
+        for p in pairs:  # each message with the full reply before it and the message that reply answered
+            msgs.append({"chat": chat, "provider": prov, "msg": p[0], "user": redact(p[2]), "chars": p[4],
+                         "ai": redact(clip(p[5] if len(p) > 5 else p[1], 3000)), "asked": asked})
+            asked = redact(clip(p[2], 800))
         complete = len(pairs) == total
         # A trimmed session keeps its cursor: the included messages are marked seen,
         # and the rest are picked up by the next run.
@@ -1903,6 +1943,7 @@ def process_batch(cfg, batch):
     result = run_learner_model(cfg, prompt, run_dir)
     notes = guard_work() + guard_index(index_limit(cfg))
     record_misses(result.get("repeats"), run_id, msgs)  # before the edits land: a miss belongs to the old wording
+    notes += replay_guard(cfg, run_dir, whole=False)
     try:
         skill_changes = apply_skill_edits(result.get("skill_edits"), skills, run_id)
         files = [p for _, p in changed_paths(WORK)]
@@ -2046,6 +2087,8 @@ def cmd_status():
     print(outcome_report())
     print("\nmisses in the last 30 days (kept after a rewrite):")
     print(miss_history_report())
+    import replay
+    print("\nreplay cases (saved misses that rule changes must not do worse on): %s" % replay.status_line())
     print("\nnotes opened in the last 7 days:")
     print(note_use_report())
     print("\nnotes loaded by folder or file in the last 7 days (by hooks, counted apart from opens):")

@@ -1,0 +1,36 @@
+{
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "picks": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "case": {
+            "type": "string"
+          },
+          "pick": {
+            "type": "string",
+            "enum": [
+              "A",
+              "B"
+            ]
+          },
+          "why": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "case",
+          "pick",
+          "why"
+        ]
+      }
+    }
+  },
+  "required": [
+    "picks"
+  ]
+}

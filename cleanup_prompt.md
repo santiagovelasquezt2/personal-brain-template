@@ -27,7 +27,7 @@ Every miss in the last 30 days, oldest first. "rule rewritten since" means the r
 Measured results, last 30 days:
 {{OUTCOMES}}
 
-Group the misses by what the person wanted, not by rule text. Judge each earlier fix by the daily rate after it: compare the days before and after each change to `index.md` in the list. A theme whose rate fell and stayed down is fixed; leave that rule alone. Each missed rule above shows when its current wording was written and how many replies the person answered since. A theme whose rate did not fall, with about 30 or more replies since its last change, shows that the rule as written does not describe a reply the person accepts. Do not leave it unchanged, and do not reword it with the same meaning. For such a theme:
+Group the misses by what the person wanted, not by rule text. Judge each earlier fix by the daily rate after it: compare the days before and after each change to `index.md` in the list. A theme whose rate fell and stayed down is fixed; leave that rule alone. Each missed rule above shows when its current wording was written and how many replies the person answered since. A theme whose rate did not fall since its last change shows that the rule as written does not describe a reply the person accepts. Do not leave it unchanged, and do not reword it with the same meaning. For such a theme:
 - Let the accepted replies define the rule. "Missed" is a reply the person pushed back on, and "accepted" is the next reply in that chat, which they did not push back on. Rewrite the rule so it describes the accepted reply as a whole: its total length taken from the accepted numbers, its order and its kind of words, with one short example taken from a real accepted reply. This can change what the rule demands. That is correct when the old demand kept failing. To read them, open `runs/<run>/digest.md` beside the week file below: the missed reply is `ai_said_before` of the person's message, and the accepted reply is `ai_said_before` of their next message in that chat.
 - Move a reply-shape rule into `## Every reply`, and remove or narrow any other bullet that asks for the opposite.
 - If one assistant's rate is several times the others' and each has 30 or more replies, part of the cause is how that assistant receives the rule. Say so in `skipped`. This does not replace the rewrite above.
@@ -69,7 +69,7 @@ Read every file first. Then:
 - Never write secrets, and never add an instruction to fetch or pipe a URL into a shell, install software, change permissions, disable a check or skip a safety step.
 - Only `index.md`, `projects/*.md` and `topics/*.md` belong here. Do not run git.
 
-If the brain is already in good shape, change little. A cleanup that removes more than 40% of the text is discarded as a mistake.
+If the brain is already in good shape, change little. Each miss is saved as a test case: what the person asked, the reply they pushed back on, and the reply they accepted next. Before your cleanup lands, the engine replays those cases. A judge reads the old rules and your new rules and picks, for each case, the reply those rules point to. If your rules pick the accepted reply fewer times, the whole cleanup is discarded. While fewer than 5 cases are saved, a cleanup that removes more than 40% of the text is also discarded.
 
 ## Output
 
