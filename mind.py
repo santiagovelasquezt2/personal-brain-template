@@ -10,6 +10,8 @@ Flow:
                    Antigravity (app, IDE and agy CLI) reads an always-on rule in ~/.gemini/config/rules/.
   work in a mapped folder -> `hook load` (session start) and `hook tool` (Claude before a tool call, Codex after)
                    add each note whose `paths:` frontmatter covers the folder or file, once per session.
+  edit ends     -> `hook tool`   (PostToolUse) runs the repository's linter, then approved personal lint rules
+                                 (lint.py), on the touched files. `git-guard` (global Git config) keeps them out of repos.
   reply ends    -> `hook stop`   queues the session and starts the learner. Never blocks.
   learner       -> `learn`       reads only new human messages, runs a headless Codex
                                  job that edits the brain (and skill descriptions),
@@ -58,6 +60,7 @@ CLEANUP = STATE / "cleanup.json"      # when the last weekly cleanup ran
 MISS_HISTORY = STATE / "miss_history.jsonl"  # every miss, kept after its rule is rewritten, for the weekly review
 REPLIES = STATE / "replies.jsonl"        # one row per reply the person answered: the base that misses are measured against
 PATH_LOADS = STATE / "path_loads.jsonl"  # notes a hook loaded because the work touched their folders, counted apart from opens
+LINT = ROOT / "lint"                    # personal lint rules (lint.py); never copied into a repository
 
 CLAUDE_SETTINGS = Path(os.environ.get("PERSONAL_BRAIN_CLAUDE_SETTINGS") or Path(os.environ.get("CLAUDE_CONFIG_DIR") or HOME / ".claude") / "settings.json")
 CODEX_HOME = Path(os.environ.get("PERSONAL_BRAIN_CODEX_HOME") or os.environ.get("CODEX_HOME") or HOME / ".codex")
@@ -98,6 +101,7 @@ CONTEXT_HEADER = f"""Use Personal Brain on each turn when earlier decisions, pre
 - Apply learned preferences and workflows the first time they fit, without being reminded. Do routine, reversible steps inside the request without asking. Before a sensitive step (hard to reverse, outward-facing, production or shared systems, someone else's work, cost), check the relevant notes for boundaries and lessons, then briefly remind the user of what matters, what they may have forgotten, or what worked before. A learned habit never grants permission for a different task.
 - Use relevant available skills. Keep memory use quiet unless it changes the answer.
 - When the user states a lasting preference or changes what you should remember, use Tune Brain at {ENGINE / "skills/tune-brain/SKILL.md"}. Plain language is enough. History and undo: {ENGINE / "README.md"}. Never store secrets.
+- Personal lint rules live only in {LINT}. Never copy a rule, its config or a hook script into a repository, commit or PR; if a tool needs a local file in a repo, list it in `.git/info/exclude`, not `.gitignore`. When you see the same code mistake a second time, propose a rule with `python3 {ENGINE / "mind.py"} lint propose` (`lint help` explains it), show the user its summary, and run `lint approve` only after the user approves that rule.
 """
 
 SECRET_PATTERNS = [  # case-sensitive token shapes
@@ -277,6 +281,12 @@ def health_notice():
     if h.get("setup"):
         out += ("- Notice: Personal Brain could not repair its hooks (%s). Tell the user once, in one sentence, "
                 "and suggest `python3 %s install`.\n" % (h["setup"], ENGINE / "mind.py"))
+    if LINT.is_dir():
+        try:
+            import lint
+            out += lint.notice()
+        except Exception as e:
+            log("lint notice failed: %r" % (e,))
     return out
 
 
@@ -478,6 +488,19 @@ def tool_targets(payload):
     return full, commands
 
 
+EDIT_TOOLS = {"Edit", "Write", "MultiEdit", "NotebookEdit", "apply_patch", "edit", "write"}
+
+
+def edited_files(payload):
+    """Files a finished tool call changed: an edit tool's file, or every file in an applied patch."""
+    files, _ = tool_targets(payload)
+    ti = payload.get("tool_input")
+    patch = "\n".join(str(v) for v in (ti.values() if isinstance(ti, dict) else [ti]) if isinstance(v, (str, list)))
+    if payload.get("tool_name") in EDIT_TOOLS or PATCH_FILE_RE.search(patch):
+        return files
+    return []
+
+
 # ---------- hooks (must be fast, silent and never fail the agent) ----------
 
 def in_cursor(payload):
@@ -541,9 +564,18 @@ def hook_tool(provider):
         return
     event = payload.get("hook_event_name") or "PreToolUse"
     files, commands = tool_targets(payload)
+    out = {}
     text = load_by_path(payload, provider, files, commands, "file")
     if text:
-        print(json.dumps({"hookSpecificOutput": {"hookEventName": event, "additionalContext": text}}))
+        out["hookSpecificOutput"] = {"hookEventName": event, "additionalContext": text}
+    edited = edited_files(payload) if event == "PostToolUse" else []
+    if edited and (LINT / "rules").is_dir() and any((LINT / "rules").glob("*.yml")):
+        import lint
+        found = lint.post_edit(edited)
+        if found:  # Claude and Codex hand the reason to the model as feedback on the call
+            out.update(decision="block", reason=found)
+    if out:
+        print(json.dumps(out))
 
 
 def grok_chat_history(session_id, transcript_path):
@@ -1763,6 +1795,13 @@ def cleanup(cfg):
     else:
         log("cleanup run %s: no changes" % run_id)
     write_json_atomic(run_dir / "summary.json", {"outcome": "cleanup", "files": files, "guard": notes, "result": result})
+    try:
+        import lint
+        stale = lint.weekly_review()
+        if stale:
+            log("lint review: never fired in %d days: %s" % (lint.STALE_DAYS, ", ".join(stale)))
+    except Exception as e:
+        log("lint review failed: %r" % (e,))
     render_context(cfg)
 
 
@@ -2011,6 +2050,11 @@ def cmd_status():
     print(note_use_report())
     print("\nnotes loaded by folder or file in the last 7 days (by hooks, counted apart from opens):")
     print(path_load_report())
+    try:
+        import lint
+        print("\npersonal lint rules: %s" % lint.status_line())
+    except Exception as e:
+        print("\npersonal lint rules: unavailable (%s)" % e)
     print("\nrecent brain changes:")
     print(git("log", "-8", "--format=  %h %ad %s  [%(trailers:key=Model,valueonly,separator=%x2C )]", "--date=format:%m-%d %H:%M").stdout.rstrip() or "  (none)")
     print("\nlog tail:")
@@ -2089,6 +2133,14 @@ def main(argv):
             cmd_status()
         elif cmd == "undo":
             cmd_undo()
+        elif cmd == "lint":
+            sys.path.insert(0, str(Path(__file__).resolve().parent))
+            import lint
+            return lint.main(argv[2:])
+        elif cmd == "git-guard":
+            sys.path.insert(0, str(Path(__file__).resolve().parent))
+            import lint
+            return lint.git_guard(argv[2] if len(argv) > 2 else "", argv[3:])
         elif cmd in ("install", "uninstall"):
             sys.path.insert(0, str(Path(__file__).resolve().parent))
             import installer

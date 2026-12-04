@@ -12,11 +12,12 @@ from datetime import datetime
 from pathlib import Path
 
 import mind
+import lint
 
 MARKER = str(mind.ENGINE / "mind.py")  # identifies our hook entries
 PY = str(Path(sys.executable).resolve())
 TUNE_SKILL = Path("skills/tune-brain")
-ENGINE_FILES = ["mind.py", "installer.py", "learner_prompt.md", "cleanup_prompt.md", "learner_output.schema.json", "README.md",
+ENGINE_FILES = ["mind.py", "installer.py", "lint.py", "learner_prompt.md", "cleanup_prompt.md", "learner_output.schema.json", "README.md",
                 TUNE_SKILL / "SKILL.md"]
 
 SEED_INDEX = """# Personal Brain
@@ -79,19 +80,20 @@ def add_hook(hooks, event, command, timeout, matcher=None):
 
 
 CLAUDE_TOOLS = "Read|Edit|Write|MultiEdit|NotebookEdit|Bash|Grep|Glob"  # calls that name the files or folders they touch
+CLAUDE_EDITS = "Edit|Write|MultiEdit|NotebookEdit"  # personal lint runs after these
 
 
 def claude_hooks():
     """(event, command, timeout, matcher) for Claude Code."""
     return [("SessionStart", hook_cmd("start"), 10, None), ("SessionStart", hook_cmd("load"), 10, None),
             ("Stop", hook_cmd("stop", "claude"), 10, None), ("UserPromptSubmit", hook_cmd("prompt"), 5, None),
-            ("PreToolUse", hook_cmd("tool"), 10, CLAUDE_TOOLS)]
+            ("PreToolUse", hook_cmd("tool"), 10, CLAUDE_TOOLS), ("PostToolUse", hook_cmd("tool"), 120, CLAUDE_EDITS)]
 
 
 def codex_hooks():
     """Codex reads hook context after a tool call, so notes load from PostToolUse there."""
     return [("SessionStart", hook_cmd("start"), 10, None), ("SessionStart", hook_cmd("load", "codex"), 10, None),
-            ("Stop", hook_cmd("stop", "codex"), 10, None), ("PostToolUse", hook_cmd("tool", "codex"), 10, None)]
+            ("Stop", hook_cmd("stop", "codex"), 10, None), ("PostToolUse", hook_cmd("tool", "codex"), 120, None)]
 
 
 def remove_hooks(hooks):
@@ -141,6 +143,7 @@ def install_files():
         mind.git("add", "--", "index.md", check=True)
         mind.git("-c", "commit.gpgsign=false", "commit", "-q", "-m",
                  "Set up blank brain" + mind.model_tag("none", "none"), "--", "index.md", check=True)
+    lint.setup_dirs()
     mind.render_context(cfg)
     say("brain ready at %s" % mind.BRAIN)
 
@@ -424,6 +427,17 @@ def uninstall_antigravity():
         say("Antigravity rule removed")
 
 
+def install_git_guard():
+    """Global Git hooks (config-based, so each repository's own hooks keep running) that block personal lint files."""
+    lint.install_guard()
+    blocked, version = lint.verify_guard()
+    if blocked:
+        say("Git guard set in your global Git config and verified with %s" % version)
+    else:
+        say("WARNING: %s did not run the Git guard (config-based hooks need Git 2.54 or later). "
+            "Personal lint files are not blocked from commits until Git is updated." % version)
+
+
 def heal():
     """Daily self-check from the learner: re-add hooks another tool dropped, re-trust ours in Codex.
     If no provider has our hooks, the user uninstalled on purpose, so leave everything alone."""
@@ -450,6 +464,9 @@ def heal():
     if not antigravity_hook_present() or not mind.ANTIGRAVITY_RULE.exists():
         install_antigravity()
         fixed.append("Antigravity hook")
+    if not lint.guard_installed():
+        lint.install_guard()
+        fixed.append("Git guard")
     link = mind.GROK_HOME / "rules" / "personal-brain.md"
     if not link.is_symlink():
         install_grok()
@@ -498,6 +515,7 @@ def main(cmd, args):
         install_cursor()
         install_grok()
         install_antigravity()
+        install_git_guard()
         say("installed. New chats in Claude, Codex, Cursor, Grok and Antigravity will load the brain.")
     else:
         uninstall_skill_links()
@@ -506,5 +524,6 @@ def main(cmd, args):
         uninstall_cursor()
         uninstall_grok()
         uninstall_antigravity()
+        lint.uninstall_guard()
         say("hooks removed. The brain itself is left at %s." % mind.BRAIN)
     return 0

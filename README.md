@@ -62,12 +62,41 @@ When an assistant works there, a hook puts the note into the chat. No assistant 
 
 Each note loads once per session, and again after a session start or compaction. Every load is written to `state/path_loads.jsonl`. `status` reports these loads separately from the notes an assistant opened itself. The weekly cleanup reads both reports.
 
+## Personal lint rules
+
+When an assistant repeats the same code mistake, turn the correction into a check instead of another rule in prose. Personal rules are [ast-grep](https://ast-grep.github.io) rules (one YAML file per rule, any language ast-grep parses). They live only in `~/.personal-brain/lint/`, never inside a work repository. Install ast-grep with `brew install ast-grep`.
+
+**How they run.** After Claude edits a file (`Edit`, `Write`, `MultiEdit`, `NotebookEdit`) and after Codex applies a patch, a hook lints only the touched files, in this order:
+
+1. The repository's own linter, found from its config: ruff, ESLint, Biome, SwiftLint or RuboCop. Code you push still follows the team's rules. To name the command for a folder, add `"repo_linters": [{"folder": "~/code/app", "command": ["swiftlint", "lint", "--strict"], "extensions": [".swift"]}]` to `config.json`.
+2. Your personal rules, on top. They only add checks. A rule cannot switch a check off, and it never changes how the repository's linter runs.
+
+Problems go back to the assistant as feedback on its edit. Nothing runs until you approve your first rule. To also lint staged files when you commit, set `"lint_on_commit": true` in `config.json`.
+
+**Approving rules.** Nothing is added automatically.
+
+1. An assistant sees the same mistake a second time and runs `mind.py lint propose rule.json`. The proposal states what the rule catches, why, a bad and a good example, and where the mistake was seen (at least twice).
+2. The engine refuses the proposal when the bad example is not flagged or the good one is. It then counts how many lines the rule would flag in the current repository and saves the proposal in `lint/proposals/`. Each chat mentions waiting proposals once.
+3. You decide. `mind.py lint approve <id>` adds the rule with today's date. `mind.py lint reject <id> --reason "…"` logs it in `lint/rejected.jsonl`, and the same rule is refused if it is proposed again. The background learner cannot approve a rule.
+4. `mind.py lint review` shows each rule, how often it fired, and waiting proposals. The weekly cleanup flags rules that have not fired in 30 days until you review them. `mind.py lint remove <id>` drops a rule and keeps its text in `lint/removed.jsonl`. `mind.py lint test` re-checks every rule against its examples.
+
+**Keeping them out of shared repositories.** Personal rules must never reach a shared repository or a pull request. Setup adds two config-based hooks to your global Git config (`hook.personal-brain-guard-commit` and `hook.personal-brain-guard-push`, which need Git 2.54 or later). Setup also proves the guard works by trying a commit in a throwaway repository. These hooks run beside each repository's own hooks, including Husky, and do not replace them. They block a commit or push that contains:
+
+- a file with the personal lint marker (every file in `lint/` has it),
+- a copy of a rule, even with the marker removed, or
+- anything under a `.personal-brain` folder.
+
+`git commit --no-verify` skips the commit check, but the push check still covers every pushed commit. A pull request can only come from a pushed branch. The assistants' instructions repeat the rule and say that a file a tool needs locally belongs in `.git/info/exclude`, never `.gitignore`. The lint hook itself writes nothing into a repository. If the guard hits an internal error, it lets the commit through and prints a warning, so a bug cannot stop every commit on the Mac.
+
+Cursor's edit hook cannot send feedback to the agent, and Grok and Antigravity have no edit hook. In those tools, personal rules run only through `lint_on_commit` and `mind.py lint check <files>`. The Git guard covers every tool.
+
 ## Storage and controls
 
 | Location | Contents |
 | --- | --- |
 | `~/.personal-brain/brain/` | Local Git repository with preferences and project notes. It starts with no remote. |
 | `~/.personal-brain/state/` | Queue, redacted chat digests, logs, and configuration backups. |
+| `~/.personal-brain/lint/` | Personal lint rules, proposals, rejections and how often each rule fired. |
 | `~/.personal-brain/config.json` | Local settings. Edit this file to select a supported learner model or change run intervals. |
 | This template repository | Engine, installer, instructions, and synthetic tests. Personal notes stay outside this checkout. |
 
