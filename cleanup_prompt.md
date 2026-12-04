@@ -56,7 +56,7 @@ For each one, read the notes first. If a rule already covers it, the rule is not
 Read every file first. Then:
 1. Bring `index.md` to about 85% of its limit or less, so the learner has room for the week. Merge bullets that say the same thing. Move detail that only matters for one project or tool into its branch note. Keep the section order and the Map format.
 2. In every file, merge duplicates and near-duplicates into one bullet in the right place. When two notes conflict, the newer dated or more specific statement wins; keep one.
-3. Remove what is tied to a past moment: finished experiments, implementation details of work that has moved on, status, bookkeeping lines about the brain itself, and facts that a linked spec, skill or file already owns. Keep the pointer and when to consult it.
+3. Keep each project's `## Run & verify` commands; replace one only with a newer command for the same check. Remove what is tied to a past moment: finished experiments, implementation details of work that has moved on, status, bookkeeping lines about the brain itself, and facts that a linked spec, skill or file already owns. Keep the pointer and when to consult it.
 4. Make each remaining bullet short, concrete and in the person's plain terms. Keep each branch note under about 6000 characters.
 5. Make every Map line name the tasks and decisions where the note must be opened. Remove the Map line of a file you delete, and add one for a file you create.
 

@@ -75,6 +75,20 @@ When an assistant works there, a hook puts the note into the chat. No assistant 
 
 Each note loads once per session, and again after a session start or compaction. Every load is written to `state/path_loads.jsonl`. `status` reports these loads separately from the notes an assistant opened itself. The weekly cleanup reads both reports.
 
+## Run & verify
+
+Each project note can keep a `## Run & verify` section. It lists the exact commands that build, run and check the project, as they last worked. Each command has a short clause on what success looks like:
+
+```markdown
+## Run & verify
+- Build, install and relaunch: `make dev`; `pgrep -x Crisp` prints a process ID.
+- Tests: `make test` exits 0.
+```
+
+Every chat is told to run these commands before asking you to check its work, and to ask only about what they cannot check. When a note loads by folder, the section arrives with it.
+
+The learner fills the section from the chats. Claude and Codex transcripts record each shell command's exit status, and the digest marks a command `[ok]` or `[failed]`. The learner saves a command that worked and will be needed again, in its reusable form, without temporary paths or `| tail`. It never saves a failed command or test output. When a chat starts a new project, the learner can create its note with `paths:` and this section.
+
 ## Personal lint rules
 
 When an assistant repeats the same code mistake, turn the correction into a check instead of another rule in prose. Personal rules are [ast-grep](https://ast-grep.github.io) rules (one YAML file per rule, any language ast-grep parses). They live only in `~/.personal-brain/lint/`, never inside a work repository. Install ast-grep with `brew install ast-grep`.

@@ -105,6 +105,18 @@ elif mode == "rewrite":  # rewrite a rule in index.md, and optionally add an unr
     if os.environ.get("FAKE_EXTRA"):
         os.makedirs("topics", exist_ok=True)
         open("topics/extra.md", "w").write("# Extra\n- %s\n" % os.environ["FAKE_EXTRA"])
+elif mode == "runverify":  # stands in for a model that follows the Run & verify instructions
+    import re
+    digest = re.search(r"New messages: (\S+)", prompt).group(1)
+    checks = []
+    for line in open(digest):
+        row = json.loads(line) if line.startswith("{") else {}
+        checks += [a[len("Bash: "):-len(" [ok]")] for a in row.get("ai_did", []) if a.startswith("Bash: ") and a.endswith(" [ok]")]
+    os.makedirs("projects", exist_ok=True)
+    open("projects/newapp.md", "w").write('---\npaths: ["%s/**"]\n---\n# Newapp\n\n## Run & verify\n%s\n' % (
+        os.environ["FAKE_FOLDER"], "".join("- `%s`: passes when it exits 0.\n" % c for c in checks)))
+    with open("index.md", "a") as f:
+        f.write("- [projects/newapp.md](projects/newapp.md): Open before building or checking Newapp.\n")
 elif mode == "wipe":
     for root, _, names in os.walk("."):
         for name in names:
