@@ -8,6 +8,8 @@ Flow:
                    rule in the local Cursor plugin ~/.cursor/plugins/local/personal-brain/. The Cursor CLI
                    (cursor-agent) ignores that rule, so its own sessionStart hook prints the context.
                    Antigravity (app, IDE and agy CLI) reads an always-on rule in ~/.gemini/config/rules/.
+  work in a mapped folder -> `hook load` (session start) and `hook tool` (Claude before a tool call, Codex after)
+                   add each note whose `paths:` frontmatter covers the folder or file, once per session.
   reply ends    -> `hook stop`   queues the session and starts the learner. Never blocks.
   learner       -> `learn`       reads only new human messages, runs a headless Codex
                                  job that edits the brain (and skill descriptions),
@@ -29,6 +31,7 @@ import time
 from datetime import datetime, timedelta
 from pathlib import Path
 
+sys.modules.setdefault("mind", sys.modules[__name__])  # helper modules `import mind` and must get this one
 HOME = Path.home()
 engine_dir = Path(__file__).absolute().parent
 default_root = HOME / ".personal-brain"
@@ -54,6 +57,7 @@ MISS_LIMIT = 3                        # at this many misses the learner must rew
 CLEANUP = STATE / "cleanup.json"      # when the last weekly cleanup ran
 MISS_HISTORY = STATE / "miss_history.jsonl"  # every miss, kept after its rule is rewritten, for the weekly review
 REPLIES = STATE / "replies.jsonl"        # one row per reply the person answered: the base that misses are measured against
+PATH_LOADS = STATE / "path_loads.jsonl"  # notes a hook loaded because the work touched their folders, counted apart from opens
 
 CLAUDE_SETTINGS = Path(os.environ.get("PERSONAL_BRAIN_CLAUDE_SETTINGS") or Path(os.environ.get("CLAUDE_CONFIG_DIR") or HOME / ".claude") / "settings.json")
 CODEX_HOME = Path(os.environ.get("PERSONAL_BRAIN_CODEX_HOME") or os.environ.get("CODEX_HOME") or HOME / ".codex")
@@ -246,14 +250,15 @@ def render_context(cfg=None):
     except Exception:
         index = "(The brain is empty so far.)"
     notice = health_notice()
-    budget = int(cfg["context_char_limit"]) - len(CONTEXT_HEADER) - len(notice) - 200
+    folders = folder_map()
+    budget = int(cfg["context_char_limit"]) - len(CONTEXT_HEADER) - len(notice) - len(folders) - 200
     if len(index) > budget:  # cut preferences from the end, but keep the Map whole
         head, sep, tail = index.partition("\n## Map")
         note = "\n\n…(cut to fit; read %s for the rest)\n" % (BRAIN / "index.md")
         room = max(0, budget - len(sep + tail) - len(note))
         index = (head[:room].rsplit("\n", 1)[0] + note + sep + tail)[:budget]
         log("index.md is over the context limit; context was cut")
-    text = CONTEXT_HEADER + notice + "\n---\n\n" + index + "\n"
+    text = CONTEXT_HEADER + notice + "\n---\n\n" + index + folders + "\n"
     write_text_atomic(CONTEXT, text)
     if CURSOR_RULE.exists():  # created by install; Cursor rules need frontmatter, so it's a copy, not a link
         write_text_atomic(CURSOR_RULE, CURSOR_RULE_HEAD + text)
@@ -296,13 +301,181 @@ ANTIGRAVITY_RULE_HEAD = "---\ntrigger: always_on\ndescription: Personal Brain co
 
 
 def fresh_context(cfg=None):
-    """Re-render when the brain index changed since the last render (e.g. a hand edit)."""
+    """Re-render when the index or a note changed since the last render (e.g. a hand edit)."""
     try:
-        if CONTEXT.stat().st_mtime >= (BRAIN / "index.md").stat().st_mtime:
+        notes = [BRAIN / "index.md"] + [p for d in ("projects", "topics") for p in (BRAIN / d).glob("*.md")]
+        if CONTEXT.stat().st_mtime >= max(p.stat().st_mtime for p in notes):
             return CONTEXT.read_text()
     except Exception:
         pass
     return render_context(cfg)
+
+
+# ---------- notes by path: a note's `paths:` frontmatter loads it when the work touches those folders ----------
+
+FRONTMATTER_RE = re.compile(r"\A---[ \t]*\n(.*?)\n---[ \t]*(?:\n|\Z)", re.S)
+PATH_NOTE_LIMIT = 4500   # per note; Claude caps one hook's context at 10,000 characters
+PATCH_FILE_RE = re.compile(r"^\*\*\* (?:Add|Update) File: (.+?)\s*$", re.M)
+
+
+def split_frontmatter(text):
+    """(frontmatter lines, body). A note without frontmatter has none."""
+    m = FRONTMATTER_RE.match(text)
+    return (m.group(1).splitlines(), text[m.end():]) if m else ([], text)
+
+
+def note_paths(text):
+    """The globs in a note's `paths:` frontmatter: a flow list, a single value, or a block list."""
+    lines, _ = split_frontmatter(text)
+    for i, line in enumerate(lines):
+        m = re.match(r"^paths:[ \t]*(.*)$", line)
+        if not m:
+            continue
+        value = m.group(1).strip()
+        if value.startswith("["):
+            try:
+                items = json.loads(value)
+            except ValueError:
+                items = value.strip("[]").split(",")
+        elif value:
+            items = [value]
+        else:
+            items = []
+            for row in lines[i + 1:]:
+                item = re.match(r"^[ \t]*-[ \t]*(.+)$", row)
+                if not item:
+                    break
+                items.append(item.group(1))
+        items = items if isinstance(items, list) else []
+        return [s for s in (str(p).strip().strip("'\"") for p in items if isinstance(p, str)) if s]
+    return []
+
+
+def path_glob(pattern):
+    """(regex, folder) for an absolute or ~ glob. A plain folder or `folder/**` covers the folder and all below it.
+    A glob that would cover the whole disk or home folder is ignored: it would load the note into every chat."""
+    p = os.path.expanduser(pattern.strip())
+    if not p.startswith("/"):
+        return None
+    below = p.endswith("/**") or not any(c in p for c in "*?")
+    p = (p[:-3] if p.endswith("/**") else p).rstrip("/") or "/"
+    cut = min([p.find(c) for c in "*?" if c in p] or [len(p)])
+    folder = p if cut == len(p) else p[:cut].rsplit("/", 1)[0]
+    if len(Path(folder).parts) < 3 or folder in (str(HOME), str(HOME.parent)):
+        return None
+    rx, i = "", 0
+    while i < len(p):
+        if p.startswith("**/", i):
+            rx, i = rx + "(?:[^/]+/)*", i + 3
+        elif p.startswith("**", i):
+            rx, i = rx + ".*", i + 2
+        else:
+            rx, i = rx + {"*": "[^/]*", "?": "[^/]"}.get(p[i], re.escape(p[i])), i + 1
+    return re.compile("^%s%s$" % (rx, "(?:/.*)?" if below else "")), folder
+
+
+def path_notes():
+    """[(note, [(regex, folder)], text)] for every note with usable `paths:`."""
+    out = []
+    for d in ("projects", "topics"):
+        for f in sorted((BRAIN / d).glob("*.md")) if (BRAIN / d).is_dir() else []:
+            text = read_text(f)
+            globs = [g for g in map(path_glob, note_paths(text)) if g]
+            if globs:
+                out.append(("%s/%s" % (d, f.name), globs, text))
+    return out
+
+
+def tilde(path):
+    home = str(HOME)
+    return "~" + path[len(home):] if path == home or path.startswith(home + "/") else path
+
+
+def folder_map():
+    """The folder list for assistants without hooks (Cursor app, Grok, Antigravity): they open the note themselves."""
+    rows = ["- %s: %s" % (", ".join(sorted({tilde(f) for _, f in globs})), rel) for rel, globs, _ in path_notes()]
+    if not rows:
+        return ""
+    return ("\n\n## Notes by folder\n\nWhen the work is in one of these folders, follow its note. "
+            "Hooks load it for you in Claude and Codex; otherwise open it.\n" + "\n".join(rows))
+
+
+def folder_in(command, folder):
+    """A shell command names the folder (absolute, ~ or $HOME form), not just a longer name that starts with it."""
+    forms = {folder}
+    if folder.startswith(str(HOME) + "/"):
+        rest = folder[len(str(HOME)):]
+        forms |= {"~" + rest, "$HOME" + rest, "${HOME}" + rest}
+    return any(re.search(re.escape(f) + r"(?![\w.-])", command) for f in forms)
+
+
+def path_target(globs, files, commands):
+    """The first file, folder or command that falls under one of a note's globs."""
+    for rx, folder in globs:
+        for f in files:
+            if rx.match(f) or rx.match(os.path.realpath(f)):
+                return f
+        for c in commands:
+            if folder_in(c, folder):
+                return folder
+    return None
+
+
+def session_key(payload, provider):
+    sid = (payload.get("session_id") or payload.get("sessionId") or payload.get("conversation_id")
+           or payload.get("conversationId") or "")
+    return sha("%s:%s" % (provider, sid)) if sid else ""
+
+
+def load_by_path(payload, provider, files, commands, via, repeat=False):
+    """Context for each note whose folders the work touches, once per session (again after a session start,
+    since a compacted chat lost it). Every load is logged, so status can tell loads by path from opens."""
+    files = [f for f in files if isinstance(f, str) and f.startswith("/")]
+    commands = [c for c in commands if isinstance(c, str) and c.strip()]
+    notes = path_notes() if files or commands else []
+    if not notes:
+        return ""
+    session = session_key(payload, provider)
+    done = set() if repeat or not session else {r.get("note") for r in read_rows(PATH_LOADS) if r.get("session") == session}
+    parts, rows = [], []
+    for rel, globs, text in notes:
+        target = None if rel in done else path_target(globs, files, commands)
+        if not target:
+            continue
+        body = split_frontmatter(text)[1].strip()
+        if len(body) > PATH_NOTE_LIMIT:
+            body = body[:PATH_NOTE_LIMIT] + "\n…(cut to fit; the rest is in %s in the brain folder)" % rel
+        parts.append("Personal Brain loaded %s because this work touches %s. Follow it like the index; "
+                     "the current request still comes first.\n\n%s" % (rel, tilde(target), body))
+        rows.append({"at": now_iso(), "provider": provider, "session": session, "note": rel, "via": via,
+                     "target": clip(tilde(target), 200)})
+    if rows:
+        STATE.mkdir(parents=True, exist_ok=True)
+        with open(PATH_LOADS, "a") as f:
+            f.write("".join(json.dumps(r) + "\n" for r in rows))
+    return clip("\n\n---\n\n".join(parts), 9000)
+
+
+def tool_targets(payload):
+    """Absolute files and raw shell commands a tool call touches: file arguments, apply_patch file headers
+    (relative to the session folder) and shell commands, which name their folders as text."""
+    cwd = payload.get("cwd") or ""
+    ti = payload.get("tool_input")
+    ti = {"command": ti} if isinstance(ti, (str, list)) else ti if isinstance(ti, dict) else {}
+    files, commands = [], []
+    for key, value in ti.items():
+        if isinstance(value, list):
+            value = " ".join(str(x) for x in value)
+        if not isinstance(value, str) or not value.strip():
+            continue
+        if key in ("file_path", "notebook_path", "path"):
+            files.append(value)
+        patched = PATCH_FILE_RE.findall(value)
+        files += patched
+        if key in ("command", "cmd") and not patched:
+            commands.append(value)
+    full = [os.path.normpath(os.path.join(cwd, os.path.expanduser(f))) for f in files if cwd or f.startswith(("/", "~"))]
+    return full, commands
 
 
 # ---------- hooks (must be fast, silent and never fail the agent) ----------
@@ -339,9 +512,38 @@ def hook_start(provider):
     if os.environ.get("GROK_HOOK_EVENT"):
         return  # Grok reads the rendered file from ~/.grok/rules; its SessionStart output is ignored
     if in_cursor(payload):  # the Cursor CLI skips local plugin rules but honors sessionStart context
-        print(json.dumps({"additional_context": text}))
+        notes = load_by_path(payload, "cursor", list(payload.get("workspace_roots") or []), [], "folder", repeat=True)
+        print(json.dumps({"additional_context": text + ("\n---\n\n" + notes if notes else "")}))
         return
     print(json.dumps({"hookSpecificOutput": {"hookEventName": "SessionStart", "additionalContext": text}}))
+
+
+def hook_quiet(payload, provider):
+    """Hooks that add notes stay out of the learner, Grok (which ignores hook output) and Cursor running Claude's hooks."""
+    return bool(os.environ.get("MIND_LEARNER") or os.environ.get("GROK_HOOK_EVENT") or in_cursor(payload)
+                or not load_config().get("enabled", True))
+
+
+def hook_load(provider):
+    """Session start: load the notes whose folders hold the session's folder (its own hook, for its own size cap)."""
+    payload = read_stdin_json()
+    if hook_quiet(payload, provider):
+        return
+    text = load_by_path(payload, provider, [payload.get("cwd")], [], "folder", repeat=True)
+    if text:
+        print(json.dumps({"hookSpecificOutput": {"hookEventName": "SessionStart", "additionalContext": text}}))
+
+
+def hook_tool(provider):
+    """Before (Claude) or after (Codex) a tool call: load the notes whose folders the call touches."""
+    payload = read_stdin_json()
+    if hook_quiet(payload, provider):
+        return
+    event = payload.get("hook_event_name") or "PreToolUse"
+    files, commands = tool_targets(payload)
+    text = load_by_path(payload, provider, files, commands, "file")
+    if text:
+        print(json.dumps({"hookSpecificOutput": {"hookEventName": event, "additionalContext": text}}))
 
 
 def grok_chat_history(session_id, transcript_path):
@@ -1144,7 +1346,8 @@ def brain_listing(root):
         if ".git" in p.parts:
             continue
         try:
-            first = next((l.strip("# ").strip() for l in p.read_text().splitlines() if l.strip()), "")
+            body = split_frontmatter(p.read_text())[1]
+            first = next((l.strip("# ").strip() for l in body.splitlines() if l.strip()), "")
         except Exception:
             first = ""
         rows.append("- %s (%d chars): %s" % (p.relative_to(root), p.stat().st_size, clip(first, 100)))
@@ -1498,6 +1701,15 @@ def note_use_report(days=7):
     return "\n".join(out) or "(no chats found)"
 
 
+def path_load_report(days=7):
+    """Per note: in how many sessions a hook loaded it because the work touched its folders. Kept apart from opens."""
+    since, by_note = (datetime.now() - timedelta(days=days)).strftime("%Y-%m-%d"), {}
+    for r in read_rows(PATH_LOADS, since):
+        by_note.setdefault(r.get("note", "?"), {}).setdefault(r.get("provider", "?"), set()).add(r.get("session"))
+    return "\n".join("- %s: %s" % (note, ", ".join("%s %d session(s)" % (p, len(s)) for p, s in sorted(by.items())))
+                     for note, by in sorted(by_note.items())) or "(none)"
+
+
 def fill_prompt(name, cfg, **extra):
     text = (ENGINE / name).read_text()
     values = {"DATE": datetime.now().strftime("%Y-%m-%d"), "BRAIN_DIR": str(WORK), "BRAIN_LISTING": brain_listing(WORK),
@@ -1526,7 +1738,8 @@ def cleanup(cfg):
     cutoff = (datetime.now() - timedelta(days=KEEP_DAYS)).strftime("%Y-%m-%d")
     write_text_atomic(REPLIES, "".join(json.dumps(r) + "\n" for r in read_rows(REPLIES, cutoff)))
     prompt = fill_prompt("cleanup_prompt.md", cfg, MISSES=misses_report(), MISS_HISTORY=miss_history_report(),
-                         NOTE_USE=note_use_report(), OUTCOMES=outcome_report(30), WEEK_PATH=week_messages(run_dir))
+                         NOTE_USE=note_use_report() + "\n\nLoaded automatically by folder or file (no open needed):\n"
+                         + path_load_report(), OUTCOMES=outcome_report(30), WEEK_PATH=week_messages(run_dir))
     (run_dir / "prompt.md").write_text(prompt)
     model = dict(cfg, model=cfg.get("cleanup_model") or cfg.get("model"), reasoning_effort=cfg["cleanup_effort"])
     log("cleanup run %s (%s)" % (run_id, model["model"] or "Codex default"))
@@ -1701,6 +1914,9 @@ def prune_runs(whole=30, failed=5):
                 (p / name).unlink()
             except OSError:
                 pass
+    if PATH_LOADS.exists() and PATH_LOADS.stat().st_size > 500_000:
+        keep = (datetime.now() - timedelta(days=KEEP_DAYS)).strftime("%Y-%m-%d")
+        write_text_atomic(PATH_LOADS, "".join(json.dumps(r) + "\n" for r in read_rows(PATH_LOADS, keep)))
 
 
 def selfcheck():
@@ -1793,6 +2009,8 @@ def cmd_status():
     print(miss_history_report())
     print("\nnotes opened in the last 7 days:")
     print(note_use_report())
+    print("\nnotes loaded by folder or file in the last 7 days (by hooks, counted apart from opens):")
+    print(path_load_report())
     print("\nrecent brain changes:")
     print(git("log", "-8", "--format=  %h %ad %s  [%(trailers:key=Model,valueonly,separator=%x2C )]", "--date=format:%m-%d %H:%M").stdout.rstrip() or "  (none)")
     print("\nlog tail:")
@@ -1852,6 +2070,10 @@ def main(argv):
                 hook_stop(provider)
             elif event == "prompt":
                 hook_prompt()
+            elif event == "load":
+                hook_load(provider)
+            elif event == "tool":
+                hook_tool(provider)
             return 0
         if cmd == "learn":
             learn()

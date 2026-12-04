@@ -394,7 +394,8 @@ sc = lambda **kw: subprocess.run([sys.executable, "-c", "import sys; sys.path.in
 sc(FAKE_TRUST="untrusted")
 trusted = json.load(open(H + "/fake_trusted")) if os.path.exists(H + "/fake_trusted") else []
 check(any("mind.py" in h["command"] for h in json.load(open(cursor_hooks))["hooks"]["stop"]), "self-check re-added Cursor hook")
-check(sorted(trusted) == ["k:session_start:2:0", "k:stop:2:0"], "self-check trusted only our exact Codex hooks: %s" % trusted)
+check(sorted(trusted) == ["k:post_tool_use:0:0", "k:session_start:0:0", "k:session_start:1:0", "k:stop:0:0"],
+      "self-check trusted only our exact Codex hooks: %s" % trusted)
 check("self-check repaired" in open(H + "/state/mind.log").read(), "self-check logged the repair")
 json.dump({"at": 0}, open(H + "/state/selfcheck.json", "w"))
 sc(FAKE_TRUST="never")

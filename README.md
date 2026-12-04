@@ -40,6 +40,28 @@ The cleanup uses the learner model at `high` effort. To give it a stronger model
 
 Keep your preferences in the brain only. If the same rules also live in `CLAUDE.md`, `AGENTS.md` or a Cursor rule, the copies drift apart and assistants follow whichever one they read first. Replace those copies with one line that points to `~/.personal-brain/brain/index.md`.
 
+## Notes that load by folder
+
+A note can list the folders it covers in frontmatter at its top:
+
+```markdown
+---
+paths: ["~/Desktop/swe/Crisp/**"]
+---
+# Crisp
+```
+
+When an assistant works there, a hook puts the note into the chat. No assistant has to decide to open it. A plain folder or `folder/**` covers everything below it. Globs that would cover your whole home folder or disk are ignored. The learner adds `paths:` when a chat shows where a project lives. You can also add it by hand.
+
+| Assistant | When the note loads |
+| --- | --- |
+| Claude Code | At session start when the session folder is inside a mapped folder (`SessionStart`). Before a `Read`, `Edit`, `Write`, `Grep`, `Glob` or `Bash` call that names a mapped file or folder (`PreToolUse`). Chats that start in a T3 scratch folder and `cd` into a project use this path. |
+| Codex | At session start (`SessionStart`). After an `apply_patch` or shell call that touches a mapped folder (`PostToolUse`). Codex accepts hook context after a tool call, so the note arrives one step later than in Claude. |
+| Cursor CLI | At session start, for the workspace folders (`sessionStart`). |
+| Cursor app, T3's Cursor provider, Grok CLI, Antigravity | No hook can add context there. Their rule file lists each mapped folder and its note under **Notes by folder**, and the assistant opens the note itself. |
+
+Each note loads once per session, and again after a session start or compaction. Every load is written to `state/path_loads.jsonl`. `status` reports these loads separately from the notes an assistant opened itself. The weekly cleanup reads both reports.
+
 ## Storage and controls
 
 | Location | Contents |
@@ -59,4 +81,4 @@ Chats use the provider you select in T3. The background learner runs Codex with 
 
 ## Test the engine
 
-Run `python3 tests/qa.py` from this directory. The suite uses a temporary home, synthetic chats, and a fake Codex executable. It exercises installation, provider input handling, learning, repeat counting, the reply log, the prompt hook, the weekly cleanup, recovery, undo, and uninstallation without a model account.
+Run `make test` (or `python3 tests/run.py`) from this directory. To check with the Python that macOS hooks use, run `make test PYTHON=/usr/bin/python3`. Each test file uses a temporary home, throwaway Git repositories, synthetic chats, and a fake Codex executable. It never touches your real home folder, repositories or model account. `tests/qa.py` covers installation, provider input handling, learning, repeat counting, the reply log, the prompt hook, the weekly cleanup, recovery, undo, and uninstallation. Each `tests/test_*.py` covers one addition below.

@@ -53,25 +53,45 @@ def hook_cmd(event, provider=None):
     return shlex.join(args)
 
 
-def is_ours(hook):
+def is_ours(hook, sub=None):
+    """One of our handlers; with `sub`, only the handler for that hook command (start, stop, load, ...)."""
     try:
         args = shlex.split(hook.get("command") or "")
     except ValueError:
         return False
-    return len(args) >= 4 and args[1:3] == [MARKER, "hook"]
+    return len(args) >= 4 and args[1:3] == [MARKER, "hook"] and sub in (None, args[3])
 
 
-def add_hook(hooks, event, command, timeout):
+def add_hook(hooks, event, command, timeout, matcher=None):
     """Add or refresh our handler only. Other handlers, even in the same group, are left alone,
     and an existing handler keeps its position (Codex trust keys include that index)."""
     entry = {"type": "command", "command": command, "timeout": timeout}
+    sub = shlex.split(command)[3]
     groups = hooks.setdefault(event, [])
     for g in groups:
         for i, h in enumerate(g.get("hooks", [])):
-            if is_ours(h):
+            if is_ours(h, sub):
                 g["hooks"][i] = entry
+                if matcher and all(is_ours(x) for x in g["hooks"]):
+                    g["matcher"] = matcher
                 return
-    groups.append({"hooks": [entry]})
+    groups.append(dict({"matcher": matcher} if matcher else {}, hooks=[entry]))
+
+
+CLAUDE_TOOLS = "Read|Edit|Write|MultiEdit|NotebookEdit|Bash|Grep|Glob"  # calls that name the files or folders they touch
+
+
+def claude_hooks():
+    """(event, command, timeout, matcher) for Claude Code."""
+    return [("SessionStart", hook_cmd("start"), 10, None), ("SessionStart", hook_cmd("load"), 10, None),
+            ("Stop", hook_cmd("stop", "claude"), 10, None), ("UserPromptSubmit", hook_cmd("prompt"), 5, None),
+            ("PreToolUse", hook_cmd("tool"), 10, CLAUDE_TOOLS)]
+
+
+def codex_hooks():
+    """Codex reads hook context after a tool call, so notes load from PostToolUse there."""
+    return [("SessionStart", hook_cmd("start"), 10, None), ("SessionStart", hook_cmd("load", "codex"), 10, None),
+            ("Stop", hook_cmd("stop", "codex"), 10, None), ("PostToolUse", hook_cmd("tool", "codex"), 10, None)]
 
 
 def remove_hooks(hooks):
@@ -133,9 +153,8 @@ def install_claude():
     if not isinstance(data, dict):
         raise SystemExit("Personal Brain: %s is not valid JSON, not touching it" % path)
     hooks = data.setdefault("hooks", {})
-    add_hook(hooks, "SessionStart", hook_cmd("start"), 10)
-    add_hook(hooks, "Stop", hook_cmd("stop", "claude"), 10)
-    add_hook(hooks, "UserPromptSubmit", hook_cmd("prompt"), 5)
+    for event, command, timeout, matcher in claude_hooks():
+        add_hook(hooks, event, command, timeout, matcher)
     backup(path)
     mind.write_json_atomic(path, data)
     say("Claude hooks set in %s" % path)
@@ -160,8 +179,8 @@ def install_codex(trust=True):
     if not isinstance(data, dict):
         raise SystemExit("Personal Brain: %s is not valid JSON, not touching it" % path)
     hooks = data.setdefault("hooks", {})
-    add_hook(hooks, "SessionStart", hook_cmd("start"), 10)
-    add_hook(hooks, "Stop", hook_cmd("stop", "codex"), 10)
+    for event, command, timeout, matcher in codex_hooks():
+        add_hook(hooks, event, command, timeout, matcher)
     backup(path)
     mind.write_json_atomic(path, data)
     say("Codex hooks set in %s" % path)
@@ -222,10 +241,10 @@ class AppServer:
 
 
 def our_codex_hooks(srv):
-    """Our two Codex handlers, matched exactly, so a foreign hook that mentions our path is never trusted."""
+    """Our Codex handlers, matched exactly, so a foreign hook that mentions our path is never trusted."""
     res = srv.call("hooks/list", {"cwds": [str(Path.home())]})
     hooks = (res.get("data") or [{}])[0].get("hooks", [])
-    mine = {hook_cmd("start"), hook_cmd("stop", "codex")}
+    mine = {command for _, command, _, _ in codex_hooks()}
     return [h for h in hooks if h.get("command") in mine]
 
 
@@ -254,7 +273,7 @@ def trust_codex_hooks(strict=True):
     finally:
         srv.close()
     states = sorted("%s=%s" % (h["eventName"], h["trustStatus"]) for h in after)
-    if len(after) < 2 or any(h["trustStatus"] != "trusted" for h in after):
+    if len(after) < len(codex_hooks()) or any(h["trustStatus"] != "trusted" for h in after):
         if strict:
             raise SystemExit("Personal Brain: Codex hooks are not trusted; open Codex and approve them in /hooks")
         raise RuntimeError("Codex hooks not trusted: %s" % (", ".join(states) or "not found"))
@@ -408,20 +427,22 @@ def uninstall_antigravity():
 def heal():
     """Daily self-check from the learner: re-add hooks another tool dropped, re-trust ours in Codex.
     If no provider has our hooks, the user uninstalled on purpose, so leave everything alone."""
+    sub = lambda command: shlex.split(command)[3]
     files = {
-        "Claude": (mind.CLAUDE_SETTINGS, ("SessionStart", "Stop", "UserPromptSubmit"), install_claude),
-        "Codex": (mind.CODEX_HOME / "hooks.json", ("SessionStart", "Stop"), lambda: install_codex(trust=False)),
-        "Cursor": (mind.CURSOR_PROJECTS.parent / "hooks.json", ("sessionStart", "stop"), install_cursor),
+        "Claude": (mind.CLAUDE_SETTINGS, [(e, sub(c)) for e, c, _, _ in claude_hooks()], install_claude),
+        "Codex": (mind.CODEX_HOME / "hooks.json", [(e, sub(c)) for e, c, _, _ in codex_hooks()],
+                  lambda: install_codex(trust=False)),
+        "Cursor": (mind.CURSOR_PROJECTS.parent / "hooks.json", [("sessionStart", "start"), ("stop", "stop")], install_cursor),
     }
 
     def present(path, events):
         hooks = (mind.read_json(path, {}) or {}).get("hooks", {})
         flat = lambda groups: [h for g in groups for h in (g.get("hooks", [g]) if isinstance(g, dict) else [])]
-        return all(any(is_ours(h) for h in flat(hooks.get(e) or [])) for e in events)
+        return all(any(is_ours(h, s) for h in flat(hooks.get(e) or [])) for e, s in events)
 
     missing = [name for name, (path, events, _) in files.items() if not present(path, events)]
-    if len(missing) == len(files):
-        return []
+    if not any(present(path, events[:1]) for path, events, _ in files.values()):
+        return []  # none of our session-start hooks anywhere: uninstalled on purpose
     fixed = []
     for name in missing:
         files[name][2]()

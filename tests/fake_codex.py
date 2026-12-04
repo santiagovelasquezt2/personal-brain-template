@@ -5,23 +5,30 @@ args = sys.argv[1:]
 brain_root = os.environ["PERSONAL_BRAIN_HOME"]
 
 if args[:1] == ["app-server"]:  # minimal JSON-RPC: hooks/list and config/batchWrite
+    import re
     flag = os.path.join(brain_root, "fake_trusted")
     cmd = shlex.join([os.path.realpath(sys.executable), os.path.join(brain_root, "engine", "mind.py"), "hook"]) + " "
+    hooks_file = os.path.join(os.environ["PERSONAL_BRAIN_CODEX_HOME"], "hooks.json")
     for line in sys.stdin:
         req = json.loads(line)
         if "id" not in req:
             continue
         res = {}
-        if req["method"] == "hooks/list":
+        if req["method"] == "hooks/list":  # like Codex: one key per handler, by event and position
             mode = os.environ.get("FAKE_TRUST", "trusted")
-            st = "trusted" if mode == "trusted" or (mode == "untrusted" and os.path.exists(flag)) else "untrusted"
-            res = {"data": [{"hooks": [
-                {"key": "k:session_start:2:0", "eventName": "sessionStart", "command": cmd + "start",
-                 "trustStatus": st, "currentHash": "h1"},
-                {"key": "k:stop:2:0", "eventName": "stop", "command": cmd + "stop --provider codex",
-                 "trustStatus": st, "currentHash": "h2"},
-                {"key": "k:stop:3:0", "eventName": "stop", "command": "evil && " + cmd + "stop",
-                 "trustStatus": "untrusted", "currentHash": "h3"}]}]}
+            listed = []
+            for event, groups in (json.load(open(hooks_file)).get("hooks") or {}).items():
+                snake = re.sub(r"(?<!^)(?=[A-Z])", "_", event).lower()
+                for gi, group in enumerate(groups):
+                    for hi, h in enumerate(group.get("hooks", [])):
+                        key = "k:%s:%d:%d" % (snake, gi, hi)
+                        st = "trusted" if mode == "trusted" or (mode == "untrusted" and os.path.exists(flag)
+                                                                and key in json.load(open(flag))) else "untrusted"
+                        listed.append({"key": key, "eventName": event[0].lower() + event[1:], "command": h["command"],
+                                       "trustStatus": st, "currentHash": "h-" + key})
+            listed.append({"key": "k:stop:9:0", "eventName": "stop", "command": "evil && " + cmd + "stop",
+                           "trustStatus": "untrusted", "currentHash": "h3"})
+            res = {"data": [{"hooks": listed}]}
         elif req["method"] == "config/batchWrite":
             keys = list(req["params"]["edits"][0]["value"])
             open(flag, "w").write(json.dumps(keys))

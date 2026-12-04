@@ -32,6 +32,7 @@ Current brain files:
 - Use `## How I work` for preferences, boundaries, and autonomy rules that apply across projects.
 - Use `## Map` for one-line pointers to branch files. State when to open each file.
 - Use `projects/<name>.md` for one project or repository. Use `topics/<name>.md` for a recurring subject, tool, or workflow.
+- A note can start with frontmatter that lists the folders it covers, as absolute or `~` globs: `---` on the first line, then `paths: ["~/code/app/**"]`, then `---`. Hooks load the note automatically when an assistant works in those folders, so it does not depend on the Map. Add or fix it when the messages or `ai_did` show where the project lives on disk (a `cd`, a file path). Use the real folder, never a guess, and never the home folder itself. Keep the frontmatter as the first lines when you edit a note.
 - Create a branch file when the topic has several durable facts or clearly matters to the person. Otherwise update the closest existing note. Every branch file needs a Map entry.
 - Group notes under `## Sources`, `## How we work`, `## Don't touch / check first`, `## Lessons`, and `## Decisions` when useful.
 - Find the project from the work itself: the ticket, pull request, feature and product names in the messages. The folder, branch and repository in a session header can mislead, and some chats have none. One feature can span several repositories and chats; it still has one note.

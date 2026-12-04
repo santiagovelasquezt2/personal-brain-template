@@ -10,6 +10,7 @@ Current brain files:
 
 - `index.md` is put into every chat. It starts with `## Every reply` (at most 3 bullets and 700 characters; Claude gets this section again next to every message, so it holds only reply-shape rules the person kept repeating after rewrites, each with one short example). Keep that section first and within its size. Move a bullet out of it only when its theme has had no miss for 14 days. Then it has `## How I work` (rules that apply across projects) and `## Map` (one line per branch note: `- path: what's in it and when to open it`). The hard limit is {{INDEX_LIMIT}} characters; it has {{INDEX_SIZE}} now. Above the limit, new global rules are thrown away.
 - `projects/<name>.md` and `topics/<name>.md` are opened only when an assistant decides to, from the Map line alone. Some assistants open them rarely, so a rule that must hold in every chat belongs in `index.md`.
+- A note whose frontmatter lists `paths:` (folder globs) is also loaded automatically when Claude or Codex works in those folders. Keep that frontmatter as the first lines of the note. A note that is loaded by path does not need its core rules copied into `index.md`.
 
 ## Rules the person had to repeat
 
@@ -31,7 +32,7 @@ Group the misses by what the person wanted, not by rule text. Judge each earlier
 - Move a reply-shape rule into `## Every reply`, and remove or narrow any other bullet that asks for the opposite.
 - If one assistant's rate is several times the others' and each has 30 or more replies, part of the cause is how that assistant receives the rule. Say so in `skipped`. This does not replace the rewrite above.
 
-In how many chats each assistant opened each branch note in the last 7 days:
+In how many chats each assistant opened each branch note in the last 7 days, then how often hooks loaded a note by its folders:
 {{NOTE_USE}}
 
 A note that is never opened does nothing. When a rarely opened note holds rules for work the person does often, or a rule in it was missed: put a one-line trigger with its 2–3 core rules under `## How I work` in `index.md`, and make its Map line name the task. Leave a note alone when the person did no such work that week.
