@@ -15,6 +15,9 @@ commit or push that would carry a personal rule into a repository.
 A proposal is JSON: {"id": "no-print", "language": "python", "rule": {"pattern": "print($$$)"},
 "message": "Use the logger", "catches": "...", "why": "...", "bad": "print(x)", "good": "log.info(x)",
 "seen": ["where the mistake happened", "the second time"]}. `severity` (warning or error) is optional.
+
+Languages: python, javascript, typescript or react (one rule covers .js, .jsx, .ts and .tsx files), html and css.
+Other languages ast-grep parses work too.
 """
 import json
 import os
@@ -24,6 +27,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 from datetime import datetime, timedelta
 from pathlib import Path
 
@@ -45,6 +49,22 @@ ID_RE = re.compile(r"^[a-z0-9][a-z0-9-]{2,60}$")
 TOP = ("id", "language", "severity", "message", "note", "rule", "constraints", "utils", "files", "ignores")
 META = ("catches", "why", "bad", "good", "seen", "existing", "proposed", "approved")
 STALE_DAYS = 30
+JS_EXTS = (".js", ".jsx", ".mjs", ".cjs", ".ts", ".tsx", ".mts", ".cts")
+PY_EXTS = (".py", ".pyi")
+CSS_EXTS = (".css", ".scss", ".less")
+HTML_EXTS = (".html", ".htm")
+# One parser (ast-grep's TSX) for the whole JavaScript family, so a rule written for React code also runs on .js and .ts.
+LANGUAGES = dict({"python": "python", "py": "python", "html": "html", "htm": "html", "css": "css"},
+                 **{k: "tsx" for k in ("javascript", "js", "jsx", "typescript", "ts", "tsx", "react", "node")})
+LABELS = {"tsx": "JavaScript/TypeScript/React", "python": "Python", "html": "HTML", "css": "CSS"}
+SG_TEXT = HEAD + "ruleDirs:\n  - rules\nlanguageGlobs:\n  tsx: [%s]\n" % ", ".join(
+    '"*%s"' % e for e in JS_EXTS if e != ".tsx")
+
+
+def language(name):
+    """The ast-grep language a rule is stored under."""
+    n = str(name or "").strip().lower()
+    return LANGUAGES.get(n, n)
 
 
 def say(msg):
@@ -153,8 +173,8 @@ def proposal_files():
 def setup_dirs():
     for d in (RULES, PROPOSALS):
         d.mkdir(parents=True, exist_ok=True)
-    if not SGCONFIG.exists():
-        SGCONFIG.write_text(HEAD + "ruleDirs:\n  - rules\n")
+    if mind.read_text(SGCONFIG) != SG_TEXT:
+        SGCONFIG.write_text(SG_TEXT)
 
 
 # ---------- running: the repository's linter first, then the personal rules ----------
@@ -184,49 +204,102 @@ def scan(rule_or_config, targets, cwd=None, stdin=None):
     return out
 
 
-# (name, config files that mark the repo as using it, file extensions, command)
+# (name, config files that mark a folder as using it, file extensions, command). "file:text" means the file mentions
+# text; "package.json:key" means package.json has that top-level key.
 REPO_LINTERS = [
-    ("ruff", ("ruff.toml", ".ruff.toml", "pyproject.toml:[tool.ruff"), (".py", ".pyi"), ["ruff", "check", "--quiet"]),
-    ("eslint", ("eslint.config.js", "eslint.config.mjs", "eslint.config.cjs", "eslint.config.ts", ".eslintrc",
-                ".eslintrc.js", ".eslintrc.cjs", ".eslintrc.json", ".eslintrc.yml", ".eslintrc.yaml"),
-     (".js", ".jsx", ".mjs", ".cjs", ".ts", ".tsx", ".mts", ".cts"), ["eslint"]),
-    ("biome", ("biome.json", "biome.jsonc"), (".js", ".jsx", ".ts", ".tsx", ".json", ".css"), ["biome", "lint"]),
+    ("ruff", ("ruff.toml", ".ruff.toml", "pyproject.toml:[tool.ruff"), PY_EXTS, ["ruff", "check", "--quiet"]),
+    ("flake8", (".flake8", "setup.cfg:[flake8]", "tox.ini:[flake8]"), PY_EXTS, ["flake8"]),
+    ("pylint", (".pylintrc", "pylintrc", "pyproject.toml:[tool.pylint"), PY_EXTS, ["pylint", "--score=n"]),
+    ("eslint", tuple("eslint.config." + e for e in ("js", "mjs", "cjs", "ts", "mts", "cts"))
+     + tuple(".eslintrc" + e for e in ("", ".js", ".cjs", ".json", ".yml", ".yaml")) + ("package.json:eslintConfig",),
+     JS_EXTS, ["eslint"]),
+    ("biome", ("biome.json", "biome.jsonc"), JS_EXTS + (".json", ".jsonc", ".css"),
+     ["biome", "lint", "--files-ignore-unknown=true", "--no-errors-on-unmatched"]),
+    ("oxlint", (".oxlintrc.json",), JS_EXTS, ["oxlint"]),
+    ("stylelint", tuple(".stylelintrc" + e for e in ("", ".json", ".yml", ".yaml", ".js", ".cjs", ".mjs"))
+     + tuple("stylelint.config." + e for e in ("js", "cjs", "mjs", "ts")) + ("package.json:stylelint",),
+     CSS_EXTS, ["stylelint", "--allow-empty-input"]),
+    ("htmlhint", (".htmlhintrc",), HTML_EXTS, ["htmlhint"]),
+    ("html-validate", tuple(".htmlvalidate." + e for e in ("json", "js", "cjs", "mjs")), HTML_EXTS, ["html-validate"]),
     ("swiftlint", (".swiftlint.yml",), (".swift",), ["swiftlint", "lint", "--quiet"]),
     ("rubocop", (".rubocop.yml",), (".rb",), ["rubocop", "--format", "simple"]),
 ]
+LINTER_SECONDS = 100  # all repository linters together, inside the edit hook's 120 seconds
 
 
-def _uses(root, marker):
+def _uses(folder, marker):
     name, _, needle = marker.partition(":")
-    p = root / name
-    return p.is_file() and (not needle or needle in mind.read_text(p))
+    p = folder / name
+    if not p.is_file():
+        return False
+    if not needle:
+        return True
+    text = mind.read_text(p)
+    if name == "package.json":
+        try:
+            data = json.loads(text)
+        except ValueError:
+            return False
+        return isinstance(data, dict) and needle in data
+    return needle in text
 
 
-def repo_linter(root, files):
-    """(name, argv) for the repository's own linter on these files, or (name, None) when it isn't installed.
-    `repo_linters` in config.json overrides detection for a folder: {"folder": ..., "command": [...], "extensions": [...]}."""
+def _within(root, folder):
+    return folder == root or root in folder.parents
+
+
+def _config_dir(root, path, markers):
+    """The nearest folder from the file up to the repository root whose config uses this linter (monorepos keep
+    configs in packages)."""
+    folder = Path(path).parent
+    while _within(root, folder):
+        if any(_uses(folder, m) for m in markers):
+            return folder
+        folder = folder.parent
+    return None
+
+
+def _linter_exe(command, folder, root, path):
+    for d in [folder] + [p for p in folder.parents if _within(root, p)]:
+        for sub in ("node_modules/.bin", ".venv/bin", "venv/bin"):
+            exe = d / sub / command
+            if os.access(str(exe), os.X_OK):
+                return str(exe)
+    return shutil.which(command, path=path)
+
+
+def repo_linters(root, files):
+    """[(name, folder, argv)] for every linter the repository configures for these files, each run from the folder
+    that holds its config; argv is None when that linter isn't installed. `repo_linters` in config.json overrides
+    detection for a folder: [{"folder": ..., "command": [...], "extensions": [...]}]."""
     cfg = mind.load_config()
+    configured, out = False, []
     for entry in cfg.get("repo_linters") or []:
         folder = os.path.realpath(os.path.expanduser(str(entry.get("folder", ""))))
         if folder and (str(root) == folder or str(root).startswith(folder + "/")):
+            configured = True
             exts = tuple(entry.get("extensions") or ())
-            mine = [f for f in files if not exts or f.endswith(exts)]
-            return (entry.get("name") or "configured linter", list(entry["command"]) + mine) if mine else None
-    path = mind.child_env(cfg)["PATH"]
+            mine = [os.path.relpath(f, str(root)) for f in files if not exts or f.endswith(exts)]
+            if mine:
+                out.append((entry.get("name") or "configured linter", root, list(entry["command"]) + mine))
+    if configured:
+        return out
+    path, groups = mind.child_env(cfg)["PATH"], {}
     for name, markers, exts, command in REPO_LINTERS:
-        mine = [f for f in files if f.endswith(exts)]
-        if not mine or not any(_uses(root, m) for m in markers):
-            continue
-        local = [root / "node_modules" / ".bin" / command[0], root / ".venv" / "bin" / command[0]]
-        exe = next((str(p) for p in local if os.access(str(p), os.X_OK)), None) or shutil.which(command[0], path=path)
-        return (name, [exe] + command[1:] + mine) if exe else (name, None)
-    return None
+        for f in files:
+            folder = _config_dir(root, f, markers) if f.endswith(exts) else None
+            if folder:
+                groups.setdefault((name, folder), (command, []))[1].append(f)
+    for (name, folder), (command, mine) in groups.items():
+        exe = _linter_exe(command[0], folder, root, path)
+        out.append((name, folder, [exe] + command[1:] + [os.path.relpath(f, str(folder)) for f in mine] if exe else None))
+    return out
 
 
 def repo_root(path):
     r = subprocess.run(["git", "-C", str(Path(path).parent), "rev-parse", "--show-toplevel"],
                        capture_output=True, text=True, timeout=10)
-    return Path(r.stdout.strip()) if r.returncode == 0 and r.stdout.strip() else Path(path).parent
+    return Path(os.path.realpath(r.stdout.strip()) if r.returncode == 0 and r.stdout.strip() else Path(path).parent)
 
 
 def record_fires(findings, via):
@@ -245,21 +318,30 @@ def lint_files(files, via="check"):
     result = {"layers": [], "findings": [], "failed": False}
     if not files or not rule_files():
         return result  # no approved rule yet: the layered check is off
-    by_root = {}
+    setup_dirs()
+    by_root, deadline = {}, time.time() + LINTER_SECONDS
     for f in files:
         by_root.setdefault(repo_root(f), []).append(f)
     for root, mine in sorted(by_root.items()):
         rel = [os.path.relpath(f, str(root)) for f in mine]
-        linter = repo_linter(root, rel)
-        if linter and linter[1]:
-            r = subprocess.run(linter[1], cwd=str(root), capture_output=True, text=True, timeout=90,
-                               env=mind.child_env(mind.load_config()))
+        linters = repo_linters(root, mine)
+        for name, folder, argv in linters:
+            title = "repository linter (%s%s)" % (name, "" if folder == root else " in " + os.path.relpath(str(folder), str(root)))
+            left = deadline - time.time()
+            if not argv or left < 1:
+                why = "configured, but %s is not installed" % name if not argv else "no time left in this hook"
+                result["layers"].append((title, True, why + "; skipped"))
+                continue
+            try:
+                r = subprocess.run(argv, cwd=str(folder), capture_output=True, text=True, timeout=left,
+                                   env=mind.child_env(mind.load_config()))
+            except (OSError, subprocess.TimeoutExpired) as e:
+                result["layers"].append((title, True, "could not finish (%s); skipped" % e.__class__.__name__))
+                continue
             ok = r.returncode == 0
             result["failed"] |= not ok
-            result["layers"].append(("repository linter (%s)" % linter[0], ok, mind.clip((r.stdout + r.stderr).strip(), 1500)))
-        elif linter:
-            result["layers"].append(("repository linter (%s)" % linter[0], True, "configured, but %s is not installed; skipped" % linter[0]))
-        else:
+            result["layers"].append((title, ok, mind.clip((r.stdout + r.stderr).strip(), 1500)))
+        if not linters:
             result["layers"].append(("repository linter", True, "none found for these files"))
         found = [{"rule": m.get("ruleId", "?"), "path": str(root / m.get("file", "")), "line": m["range"]["start"]["line"] + 1,
                   "message": m.get("message", ""), "why": m.get("note") or ""}
@@ -304,9 +386,15 @@ def rejected_rows():
 def check_examples(rule_path, language_rule):
     """The bad example must be flagged and the good one must not be."""
     meta = language_rule.get("metadata") or {}
-    bad = scan(rule_path, [], stdin=meta.get("bad", ""))
-    good = scan(rule_path, [], stdin=meta.get("good", ""))
+    lang = str(language_rule.get("language", ""))
     problems = []
+    if language(lang) != lang:  # JavaScript and TypeScript files are all parsed as tsx, so this rule would never run
+        problems.append("language must be %s, not %s" % (language(lang), lang))
+    try:
+        bad = scan(rule_path, [], stdin=meta.get("bad", ""))
+        good = scan(rule_path, [], stdin=meta.get("good", ""))
+    except RuntimeError as e:
+        return problems + ["ast-grep cannot run it (%s)" % e]
     if not bad:
         problems.append("the bad example is not flagged")
     if good:
@@ -330,7 +418,7 @@ def propose(arg, where):
     severity = data.get("severity") or "warning"
     if severity not in ("warning", "error"):
         raise SystemExit("Proposal refused: severity must be warning or error; personal rules only add checks.")
-    rule = {"id": rid, "language": data["language"], "severity": severity, "message": data["message"],
+    rule = {"id": rid, "language": language(data["language"]), "severity": severity, "message": data["message"],
             "note": data["why"], "rule": data["rule"]}
     for k in ("constraints", "utils", "files", "ignores"):
         if data.get(k):
@@ -344,14 +432,16 @@ def propose(arg, where):
                              % (row.get("at", "?")[:10], row.get("reason") or "no reason given"))
     setup_dirs()
     with tempfile.TemporaryDirectory(prefix="personal-lint-") as tmp:  # outside every repository
-        path = Path(tmp) / (rid + ".yml")
+        path = Path(tmp) / "rules" / (rid + ".yml")
+        path.parent.mkdir()
         path.write_text(dump_rule(rule))
+        (Path(tmp) / "sgconfig.yml").write_text(SG_TEXT)
         problems = check_examples(path, rule)
         if problems:
             raise SystemExit("Proposal refused: %s. Fix the rule or the examples." % "; ".join(problems))
         target = Path(where or os.getcwd())
         target = repo_root(target / "x") if target.is_dir() else target
-        hits = scan(path, ["."], cwd=str(target))
+        hits = scan(Path(tmp) / "sgconfig.yml", ["."], cwd=str(target))
         rule["metadata"]["existing"] = {"folder": mind.tilde(str(target)), "count": len(hits)}
         (PROPOSALS / (rid + ".yml")).write_text(dump_rule(rule))
     mind.render_context()
@@ -363,7 +453,9 @@ def propose(arg, where):
 def summary(rule, waiting=False):
     meta = rule.get("metadata") or {}
     ex = meta.get("existing") or {}
-    lines = ["%s rule `%s` (%s, %s)" % ("Proposed" if waiting else "Personal", rule.get("id"), rule.get("language"), rule.get("severity")),
+    lang = rule.get("language")
+    lines = ["%s rule `%s` (%s, %s)" % ("Proposed" if waiting else "Personal", rule.get("id"), LABELS.get(lang, lang),
+                                       rule.get("severity")),
              "Catches: %s" % meta.get("catches", rule.get("message")),
              "Why: %s" % meta.get("why", ""),
              "Bad:\n%s" % "\n".join("    " + l for l in str(meta.get("bad", "")).splitlines()),

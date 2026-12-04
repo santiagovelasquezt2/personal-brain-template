@@ -91,11 +91,13 @@ The learner fills the section from the chats. Claude and Codex transcripts recor
 
 ## Personal lint rules
 
-When an assistant repeats the same code mistake, turn the correction into a check instead of another rule in prose. Personal rules are [ast-grep](https://ast-grep.github.io) rules (one YAML file per rule, any language ast-grep parses). They live only in `~/.personal-brain/lint/`, never inside a work repository. Install ast-grep with `brew install ast-grep`.
+When an assistant repeats the same code mistake, turn the correction into a check instead of another rule in prose. Personal rules are [ast-grep](https://ast-grep.github.io) rules (one YAML file per rule). They live only in `~/.personal-brain/lint/`, never inside a work repository. Install ast-grep with `brew install ast-grep`.
+
+**Languages.** Rules can be written for Python, JavaScript, TypeScript, React (JSX and TSX), HTML and CSS, and any other language ast-grep parses. A rule for `javascript`, `typescript` or `react` is stored as one `tsx` rule and runs on every `.js`, `.jsx`, `.mjs`, `.cjs`, `.ts`, `.tsx`, `.mts` and `.cts` file. CSS rules also run inside an HTML `<style>` block, but JavaScript rules do not run inside an HTML `<script>` block. A rule may miss code next to an old-style `<Type>value` cast in a `.ts` file, because the TSX parser reads that cast as JSX.
 
 **How they run.** After Claude edits a file (`Edit`, `Write`, `MultiEdit`, `NotebookEdit`) and after Codex applies a patch, a hook lints only the touched files, in this order:
 
-1. The repository's own linter, found from its config: ruff, ESLint, Biome, SwiftLint or RuboCop. Code you push still follows the team's rules. To name the command for a folder, add `"repo_linters": [{"folder": "~/code/app", "command": ["swiftlint", "lint", "--strict"], "extensions": [".swift"]}]` to `config.json`.
+1. The repository's own linters, found from their config files: ruff, flake8 or Pylint for Python; ESLint, Biome or oxlint for JavaScript, TypeScript and React; stylelint for CSS, SCSS and Less; HTMLHint or html-validate for HTML; SwiftLint; and RuboCop. Each linter gets only its own file types. It runs from the nearest folder that holds its config, so in a monorepo it runs from the package folder. It uses the repository's own copy first (`node_modules/.bin` in that folder or a parent, or `.venv`). Code you push still follows the team's rules. To name the command for a folder, add `"repo_linters": [{"folder": "~/code/app", "command": ["swiftlint", "lint", "--strict"], "extensions": [".swift"]}]` to `config.json`.
 2. Your personal rules, on top. They only add checks. A rule cannot switch a check off, and it never changes how the repository's linter runs.
 
 Problems go back to the assistant as feedback on its edit. Nothing runs until you approve your first rule. To also lint staged files when you commit, set `"lint_on_commit": true` in `config.json`.
