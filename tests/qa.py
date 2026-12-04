@@ -11,17 +11,19 @@ H = str(Path(SBX) / ".personal-brain")
 env = {"HOME": SBX, "PATH": os.path.dirname(sys.executable) + os.pathsep + os.defpath,
        "PERSONAL_BRAIN_HOME": H, "PERSONAL_BRAIN_CLAUDE_SETTINGS": SBX + "/claude.json",
        "PERSONAL_BRAIN_CODEX_HOME": SBX + "/codex", "PERSONAL_BRAIN_GROK_HOME": SBX + "/grok",
-       "PERSONAL_BRAIN_CURSOR_HOME": SBX + "/cursor", "GIT_CONFIG_NOSYSTEM": "1", "PYTHONDONTWRITEBYTECODE": "1"}
+       "PERSONAL_BRAIN_CURSOR_HOME": SBX + "/cursor", "PERSONAL_BRAIN_ANTIGRAVITY_HOME": SBX + "/gemini/config",
+       "GIT_CONFIG_NOSYSTEM": "1", "PYTHONDONTWRITEBYTECODE": "1"}
 bin_dir = Path(SBX) / "bin"
 bin_dir.mkdir()
 fake = bin_dir / "codex"
 fake.write_text("#!" + sys.executable + "\n" + (Path(QA) / "fake_codex.py").read_text().split("\n", 1)[1])
 fake.chmod(0o755)
 env["PATH"] = str(bin_dir) + os.pathsep + env["PATH"]
-for d in ("/codex", "/cursor"):
+for d in ("/codex", "/cursor", "/gemini/config"):
     os.makedirs(SBX + d, exist_ok=True)
 for f, c in ((SBX + "/claude.json", '{"hooks":{"Stop":[{"hooks":[{"type":"command","command":"/usr/bin/other"}]}]}}'),
-             (SBX + "/codex/hooks.json", "{}"), (SBX + "/cursor/hooks.json", '{"version": 1}')):
+             (SBX + "/codex/hooks.json", "{}"), (SBX + "/cursor/hooks.json", '{"version": 1}'),
+             (SBX + "/gemini/config/hooks.json", '{"other": {"Stop": [{"command": "/usr/bin/other"}]}}')):
     open(f, "w").write(c)
 os.chmod(SBX + "/claude.json", 0o600)
 fails = []
@@ -42,7 +44,7 @@ E = H + "/engine/mind.py"
 B = H + "/brain"
 r = run(sys.executable, SRC + "/mind.py", "install", "--no-trust")
 check(r.returncode == 0, "install ok " + r.stderr[-300:])
-skill_paths = [Path(SBX) / home / "skills/tune-brain" for home in ("codex", ".", "cursor", "grok")]
+skill_paths = [Path(SBX) / home / "skills/tune-brain" for home in ("codex", ".", "cursor", "gemini/config", "grok")]
 canonical_skill = Path(H) / "engine/skills/tune-brain/SKILL.md"
 check(canonical_skill.read_bytes() == (Path(SRC) / "skills/tune-brain/SKILL.md").read_bytes()
       and all((path / "SKILL.md").samefile(canonical_skill) for path in skill_paths),
@@ -52,6 +54,13 @@ check(reinstall.returncode == 0 and all((path / "SKILL.md").samefile(canonical_s
       "reinstall from the installed engine preserves skill links")
 claude = json.load(open(SBX + "/claude.json"))
 check(claude["hooks"]["Stop"][0]["hooks"][0]["command"] == "/usr/bin/other", "foreign Claude Stop hook kept")
+ag = json.load(open(SBX + "/gemini/config/hooks.json"))
+check(ag["other"] == {"Stop": [{"command": "/usr/bin/other"}]}
+      and ag["personal-brain"]["Stop"][0]["command"].endswith("hook stop --provider antigravity"),
+      "Antigravity Stop hook added beside a foreign hook")
+ag_rule = open(SBX + "/gemini/config/rules/personal-brain.md").read()
+check(ag_rule.startswith("---\ntrigger: always_on\n") and "Personal Brain" in ag_rule.split("---", 2)[2],
+      "Antigravity always-on rule carries the brain")
 check(claude["hooks"]["UserPromptSubmit"][0]["hooks"][0]["command"].endswith("hook prompt"), "Claude prompt hook installed")
 check(oct(os.stat(SBX + "/claude.json").st_mode & 0o777) == "0o600", "settings mode kept")
 cfg = json.load(open(H + "/config.json"))
@@ -174,6 +183,15 @@ r = subprocess.run([sys.executable, E, "hook", "stop"], input="not json", text=T
 check(r.returncode == 0 and r.stdout == "" and time.time() - t < 1, "stop hook silent+fast on junk input")
 r = subprocess.run([sys.executable, E, "hook", "start"], input="{}", text=True, capture_output=True, env=env)
 check(json.loads(r.stdout)["hookSpecificOutput"]["hookEventName"] == "SessionStart", "start hook emits context")
+cur = json.dumps({"cursor_version": "1", "hook_event_name": "sessionStart"})
+start = lambda prov, **kw: subprocess.run([sys.executable, E, "hook", "start"] + (["--provider", prov] if prov else []),
+                                          input=cur, text=True, capture_output=True, env=dict(env, **kw)).stdout
+check("Personal Brain" in json.loads(start("cursor", CURSOR_INVOKED_AS="cursor-agent") or "{}").get("additional_context", ""),
+      "Cursor CLI gets the brain from its sessionStart hook")
+check(start("cursor") == "" and start(None, CURSOR_INVOKED_AS="cursor-agent") == "",
+      "no hook context in the Cursor app or T3 (rule file) or from Claude's hook run by Cursor")
+check(any("hook start --provider cursor" in h["command"] for h in json.load(open(SBX + "/cursor/hooks.json"))["hooks"]["sessionStart"]),
+      "Cursor sessionStart hook installed")
 r = subprocess.run([sys.executable, E, "hook", "start"], input="{}", text=True, capture_output=True,
                    env=dict(env, GROK_HOOK_EVENT="session_start"))
 check(r.stdout == "", "start hook silent under Grok")
@@ -245,6 +263,30 @@ check('"ai_did": ["Bash: git push --force origin main", "mcp:github.create_pull_
       and "a.ts" not in dg and "git status" not in dg, "assistant actions in digest, reads left out")
 code = 'await Promise.allSettled(["ls -la; git push origin x", "cat a"]); tools.delegate_task({})\n*** Update File: src/a.ts'
 check(mind.codex_exec_actions(code) == ["shell: git push origin x", "edit: src/a.ts", "delegate_task"], "Codex exec actions parsed")
+
+# Antigravity: typed text sits in <USER_REQUEST>; tool args are JSON-encoded strings
+agt = SBX + "/gemini/antigravity/brain/conv-1/.system_generated/logs/transcript.jsonl"
+os.makedirs(os.path.dirname(agt), exist_ok=True)
+with open(agt, "w") as f:
+    for o in ({"source": "SYSTEM", "type": "SYSTEM_MESSAGE", "content": "You are an agent"},
+              {"source": "USER_EXPLICIT", "type": "USER_INPUT", "created_at": "2026-12-03T10:00:00Z",
+               "content": "<USER_REQUEST>\nAlways use pnpm here.\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\ntime\n</ADDITIONAL_METADATA>"},
+              {"source": "MODEL", "type": "PLANNER_RESPONSE", "tool_calls": [
+                  {"name": "view_file", "args": {"AbsolutePath": json.dumps("/x/a.ts")}},
+                  {"name": "run_command", "args": {"CommandLine": json.dumps("pnpm install"), "Cwd": json.dumps("/x")}}]},
+              {"source": "MODEL", "type": "GENERIC", "content": "tool output"},
+              {"source": "MODEL", "type": "PLANNER_RESPONSE", "content": "Installed with pnpm."}):
+        f.write(json.dumps(o) + "\n")
+es, _, _ = mind.parse_antigravity(agt, 0)
+check([(e["role"], e["text"]) for e in es] == [("user", "Always use pnpm here."), ("act", "run_command: pnpm install"),
+                                               ("ai", "Installed with pnpm.")],
+      "Antigravity: user request, actions and reply parsed: %s" % [(e["role"], e["text"]) for e in es])
+check(mind.antigravity_transcript("conv-1") == agt, "Antigravity transcript found from the conversation id")
+before = set(os.listdir(H + "/state/queue"))
+r = subprocess.run([sys.executable, E, "hook", "stop", "--provider", "antigravity"], capture_output=True, text=True,
+                   input=json.dumps({"conversationId": "conv-1", "transcriptPath": agt}), env=dict(env, CLAUDECODE="1"))
+check(r.stdout.strip() == "{}" and set(os.listdir(H + "/state/queue")) == before,
+      "Antigravity stop hook answers {} and skips agy started by another agent")
 
 # ---- ingestion: only what the person typed reaches the learner ----
 def jl(path, rows):
@@ -466,5 +508,8 @@ check(r.returncode == 0 and all(not os.path.lexists(path) for path in skill_path
 claude = json.load(open(SBX + "/claude.json"))
 check(claude == {"hooks": {"Stop": [{"hooks": [{"type": "command", "command": "/usr/bin/other"}]}]}},
       "uninstall removed only our hooks")
+check(json.load(open(SBX + "/gemini/config/hooks.json")) == {"other": {"Stop": [{"command": "/usr/bin/other"}]}}
+      and not os.path.exists(SBX + "/gemini/config/rules/personal-brain.md"),
+      "uninstall removed only our Antigravity hook and rule")
 print("\n%d failure(s)" % len(fails))
 sys.exit(1 if fails else 0)

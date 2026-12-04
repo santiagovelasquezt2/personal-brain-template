@@ -1,4 +1,4 @@
-"""Install or remove the Personal Brain hooks for Claude, Codex and Grok. Safe to re-run."""
+"""Install or remove the Personal Brain hooks for Claude, Codex, Cursor, Grok and Antigravity. Safe to re-run."""
 import json
 import os
 import queue
@@ -282,11 +282,8 @@ def install_cursor():
     if not isinstance(data, dict):
         raise SystemExit("Personal Brain: %s is not valid JSON, not touching it" % path)
     hooks = data.setdefault("hooks", {})
-    if "sessionStart" in hooks:  # older install: Cursor's SDK ignores hook context, the rule file covers it
-        hooks["sessionStart"] = [h for h in hooks["sessionStart"] if not is_ours(h)] or None
-        if hooks["sessionStart"] is None:
-            del hooks["sessionStart"]
-    for event, cmd in (("stop", hook_cmd("stop", "cursor")),):
+    # sessionStart serves the Cursor CLI, which skips local plugin rules; the app and T3 use the rule file
+    for event, cmd in (("sessionStart", hook_cmd("start", "cursor")), ("stop", hook_cmd("stop", "cursor"))):
         entries = hooks.setdefault(event, [])  # Cursor uses flat lists, not Claude's matcher groups
         entry = {"command": cmd, "timeout": 10}
         mine = [i for i, h in enumerate(entries) if is_ours(h)]
@@ -361,13 +358,60 @@ def uninstall_grok():
         say("Grok rule removed")
 
 
+# ---------- Antigravity (desktop app, IDE and agy CLI share ~/.gemini/config) ----------
+
+def antigravity_hook_present():
+    data = mind.read_json(mind.ANTIGRAVITY_HOME / "hooks.json", {}) or {}
+    spec = data.get(mind.ANTIGRAVITY_HOOK) if isinstance(data, dict) else None
+    return isinstance(spec, dict) and any(is_ours(h) for h in spec.get("Stop") or [] if isinstance(h, dict))
+
+
+def install_antigravity():
+    path = mind.ANTIGRAVITY_HOME / "hooks.json"
+    data = mind.read_json(path, None) if path.exists() else {}
+    if not isinstance(data, dict):
+        raise SystemExit("Personal Brain: %s is not valid JSON, not touching it" % path)
+    spec = data.get(mind.ANTIGRAVITY_HOOK)
+    if spec is not None and not (isinstance(spec, dict) and all(
+            is_ours(h) for e in ("Stop",) for h in spec.get(e) or [] if isinstance(h, dict))):
+        raise SystemExit("Personal Brain: hook %r in %s isn't ours, not touching it" % (mind.ANTIGRAVITY_HOOK, path))
+    # Stop is a flat list of handlers in Antigravity; the hook name groups them
+    data[mind.ANTIGRAVITY_HOOK] = {"Stop": [{"type": "command", "command": hook_cmd("stop", "antigravity"),
+                                             "timeout": 10}]}
+    path.parent.mkdir(parents=True, exist_ok=True)
+    backup(path)
+    mind.write_json_atomic(path, data)
+    say("Antigravity hook set in %s" % path)
+    rule = mind.ANTIGRAVITY_RULE
+    if (rule.exists() or rule.is_symlink()) and (rule.is_symlink() or not rule.read_text().startswith(mind.ANTIGRAVITY_RULE_HEAD)):
+        raise SystemExit("Personal Brain: %s exists and isn't ours, not touching it" % rule)
+    rule.parent.mkdir(parents=True, exist_ok=True)
+    rule.write_text(mind.ANTIGRAVITY_RULE_HEAD)
+    mind.render_context()
+    say("Antigravity rule written: %s" % rule)
+
+
+def uninstall_antigravity():
+    path = mind.ANTIGRAVITY_HOME / "hooks.json"
+    data = mind.read_json(path, None)
+    if isinstance(data, dict) and antigravity_hook_present():
+        backup(path)
+        del data[mind.ANTIGRAVITY_HOOK]
+        mind.write_json_atomic(path, data)
+        say("Antigravity hook removed")
+    rule = mind.ANTIGRAVITY_RULE
+    if rule.is_file() and not rule.is_symlink() and rule.read_text().startswith(mind.ANTIGRAVITY_RULE_HEAD):
+        rule.unlink()
+        say("Antigravity rule removed")
+
+
 def heal():
     """Daily self-check from the learner: re-add hooks another tool dropped, re-trust ours in Codex.
     If no provider has our hooks, the user uninstalled on purpose, so leave everything alone."""
     files = {
         "Claude": (mind.CLAUDE_SETTINGS, ("SessionStart", "Stop", "UserPromptSubmit"), install_claude),
         "Codex": (mind.CODEX_HOME / "hooks.json", ("SessionStart", "Stop"), lambda: install_codex(trust=False)),
-        "Cursor": (mind.CURSOR_PROJECTS.parent / "hooks.json", ("stop",), install_cursor),
+        "Cursor": (mind.CURSOR_PROJECTS.parent / "hooks.json", ("sessionStart", "stop"), install_cursor),
     }
 
     def present(path, events):
@@ -382,6 +426,9 @@ def heal():
     for name in missing:
         files[name][2]()
         fixed.append("%s hooks" % name)
+    if not antigravity_hook_present() or not mind.ANTIGRAVITY_RULE.exists():
+        install_antigravity()
+        fixed.append("Antigravity hook")
     link = mind.GROK_HOME / "rules" / "personal-brain.md"
     if not link.is_symlink():
         install_grok()
@@ -392,7 +439,8 @@ def heal():
 
 
 def tune_skill_links():
-    homes = (mind.CODEX_HOME, mind.CLAUDE_SETTINGS.parent, mind.CURSOR_PROJECTS.parent, mind.GROK_HOME)
+    homes = (mind.CODEX_HOME, mind.CLAUDE_SETTINGS.parent, mind.CURSOR_PROJECTS.parent, mind.GROK_HOME,
+             mind.ANTIGRAVITY_HOME)
     return [home / TUNE_SKILL for home in homes]
 
 
@@ -428,12 +476,14 @@ def main(cmd, args):
         install_codex(trust="--no-trust" not in args)
         install_cursor()
         install_grok()
-        say("installed. New chats in Claude, Codex, Cursor and Grok will load the brain.")
+        install_antigravity()
+        say("installed. New chats in Claude, Codex, Cursor, Grok and Antigravity will load the brain.")
     else:
         uninstall_skill_links()
         uninstall_claude()
         uninstall_codex()
         uninstall_cursor()
         uninstall_grok()
+        uninstall_antigravity()
         say("hooks removed. The brain itself is left at %s." % mind.BRAIN)
     return 0

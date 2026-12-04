@@ -5,7 +5,7 @@ Give your assistants a shared memory on your Mac. The first install starts with 
 ## Set up your Mac
 
 1. Accept the GitHub invitation while signed in to your personal account. On the repository page, choose **Code → Download ZIP** and expand the archive. To receive future updates with Git, clone the private repository instead. You can also choose **Use this template** to create a separate private repository under your own account.
-2. Install [T3 Code for macOS](https://t3.codes/download). Open a local project and connect your chat provider. Choose Codex or Claude Code for the simplest first check. Cursor models, including Grok through Cursor, use a Cursor rule. The Grok CLI uses its own rule. Other T3 provider adapters need a compatible hook or rule to use the brain.
+2. Install [T3 Code for macOS](https://t3.codes/download). Open a local project and connect your chat provider. Choose Codex or Claude Code for the simplest first check. Cursor models, including Grok through Cursor, use a Cursor rule. The Grok CLI uses its own rule. Google Antigravity (the app, the IDE and the `agy` CLI) uses an always-on rule and a Stop hook in `~/.gemini/config/`. Other T3 provider adapters need a compatible hook or rule to use the brain.
 3. Install Git and Python 3.9 or later. On a fresh Mac, run `xcode-select --install` in Terminal and let it finish. Check `git --version` and `python3 --version`. Install a recent [Codex CLI](https://github.com/openai/codex#quickstart) even if you normally chat with Claude or Grok. With Homebrew, use `brew install --cask codex`. Run `codex login` with your personal account, then check `codex login status`.
 4. Open the downloaded repository folder as a local project in T3 Code. Ask the assistant: **“Run ./setup from this folder and verify Personal Brain is installed.”** You can also run `./setup` in Terminal from that folder. Run it as your normal Mac user.
 5. Start a **new T3 chat** in any local project. Ask **“What is the title of the shared memory in your starting instructions? Answer without reading files.”** The answer should include **Personal Brain**. Existing chats can keep the instructions they received at startup.
@@ -18,7 +18,7 @@ You can start with one project. When you add another project in T3, tell the ass
 
 In a T3 chat, say **“From now on, put user-visible changes first in release notes for this project.”** Tune Brain saves the rule locally and refreshes the shared context. Future chats apply it when they write release notes for this project. You can use plain language to add, correct, or remove a rule.
 
-Codex, Claude Code, Cursor, and the Grok CLI use one installed skill. Each provider has a link to the same file. Start a new chat after installation to refresh the skill list. To add the skill to an existing installation, run `./setup` from the updated template.
+Codex, Claude Code, Cursor, the Grok CLI, and Antigravity use one installed skill. Each provider has a link to the same file. Start a new chat after installation to refresh the skill list. To add the skill to an existing installation, run `./setup` from the updated template.
 
 ## Check that it learns
 

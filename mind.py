@@ -5,7 +5,9 @@ Flow:
   chat starts   -> `hook start`  prints the brain index as context (Claude, Codex).
                    Grok reads the same rendered file from ~/.grok/rules/personal-brain.md, and Cursor
                    (incl. T3's Cursor provider, which ignores hook context and ~/.cursor/rules) from a
-                   rule in the local Cursor plugin ~/.cursor/plugins/local/personal-brain/.
+                   rule in the local Cursor plugin ~/.cursor/plugins/local/personal-brain/. The Cursor CLI
+                   (cursor-agent) ignores that rule, so its own sessionStart hook prints the context.
+                   Antigravity (app, IDE and agy CLI) reads an always-on rule in ~/.gemini/config/rules/.
   reply ends    -> `hook stop`   queues the session and starts the learner. Never blocks.
   learner       -> `learn`       reads only new human messages, runs a headless Codex
                                  job that edits the brain (and skill descriptions),
@@ -60,6 +62,11 @@ CURSOR_PROJECTS = Path(os.environ.get("PERSONAL_BRAIN_CURSOR_HOME") or str(HOME 
 CURSOR_PLUGIN = CURSOR_PROJECTS.parent / "plugins" / "local" / "personal-brain"
 CURSOR_RULE = CURSOR_PLUGIN / "rules" / "personal-brain.mdc"
 GROK_SESSIONS = GROK_HOME / "sessions"
+ANTIGRAVITY_HOME = Path(os.environ.get("PERSONAL_BRAIN_ANTIGRAVITY_HOME") or str(HOME / ".gemini" / "config"))
+ANTIGRAVITY_RULE = ANTIGRAVITY_HOME / "rules" / "personal-brain.md"
+ANTIGRAVITY_HOOK = "personal-brain"  # Antigravity hooks.json maps a hook name to its events
+# Each Antigravity surface keeps its chats in ~/.gemini/<surface>/brain/<conversation>/.system_generated/logs/
+ANTIGRAVITY_TRANSCRIPTS = "*/brain/*/.system_generated/logs/transcript.jsonl"
 
 DEFAULTS = {
     "enabled": True,
@@ -250,6 +257,8 @@ def render_context(cfg=None):
     write_text_atomic(CONTEXT, text)
     if CURSOR_RULE.exists():  # created by install; Cursor rules need frontmatter, so it's a copy, not a link
         write_text_atomic(CURSOR_RULE, CURSOR_RULE_HEAD + text)
+    if ANTIGRAVITY_RULE.exists():  # same for Antigravity: always-on rules need frontmatter
+        write_text_atomic(ANTIGRAVITY_RULE, ANTIGRAVITY_RULE_HEAD + text)
     return text
 
 
@@ -283,6 +292,7 @@ def record_health(error=None, key="learner"):
 
 
 CURSOR_RULE_HEAD = "---\ndescription: Personal Brain context and project map\nalwaysApply: true\n---\n\n"
+ANTIGRAVITY_RULE_HEAD = "---\ntrigger: always_on\ndescription: Personal Brain context and project map\n---\n\n"
 
 
 def fresh_context(cfg=None):
@@ -320,14 +330,17 @@ def hook_start(provider):
     payload = read_stdin_json()
     if os.environ.get("MIND_LEARNER"):
         return
-    if in_cursor(payload):
-        return  # Cursor loads the brain from the local mind plugin's rule instead
+    if in_cursor(payload) and not (provider == "cursor" and os.environ.get("CURSOR_INVOKED_AS")):
+        return  # the Cursor app and T3's Cursor provider load the brain from the local plugin's rule
     cfg = load_config()
     if not cfg.get("enabled", True):
         return
     text = fresh_context(cfg)
     if os.environ.get("GROK_HOOK_EVENT"):
         return  # Grok reads the rendered file from ~/.grok/rules; its SessionStart output is ignored
+    if in_cursor(payload):  # the Cursor CLI skips local plugin rules but honors sessionStart context
+        print(json.dumps({"additional_context": text}))
+        return
     print(json.dumps({"hookSpecificOutput": {"hookEventName": "SessionStart", "additionalContext": text}}))
 
 
@@ -350,8 +363,18 @@ def cursor_transcript(conversation_id):
     return None
 
 
+def antigravity_transcript(conversation_id):
+    if conversation_id and re.match(r"^[A-Za-z0-9\-]+$", conversation_id):
+        pattern = ANTIGRAVITY_TRANSCRIPTS.replace("/brain/*/", "/brain/%s/" % conversation_id)
+        for c in ANTIGRAVITY_HOME.parent.glob(pattern):
+            return str(c)
+    return None
+
+
 def hook_stop(provider):
     payload = read_stdin_json()
+    if provider == "antigravity":
+        print("{}")  # Antigravity expects a JSON object; anything but "continue" lets the agent stop
     if os.environ.get("MIND_LEARNER"):
         return
     cfg = load_config()
@@ -369,9 +392,12 @@ def hook_stop(provider):
             return
         if os.environ.get("CLAUDECODE") or os.environ.get("CODEX_THREAD_ID"):
             return  # Grok started by a Claude or Codex agent (a review brief), not by the person
+    if provider == "antigravity" and (os.environ.get("CLAUDECODE") or os.environ.get("CODEX_THREAD_ID")):
+        return  # agy started by a Claude or Codex agent (a brief), not by the person
     if payload.get("agent_id"):
         return  # inside a subagent, not a human chat
-    sid = payload.get("session_id") or payload.get("sessionId") or payload.get("conversation_id")
+    sid = (payload.get("session_id") or payload.get("sessionId") or payload.get("conversation_id")
+           or payload.get("conversationId"))
     tp = payload.get("transcript_path") or payload.get("transcriptPath")
     if provider == "grok":
         tp = grok_chat_history(sid, tp)
@@ -379,6 +405,8 @@ def hook_stop(provider):
         tp = tp or os.environ.get("CURSOR_TRANSCRIPT_PATH") or cursor_transcript(sid)
         if tp and "t3-cursor-text" in tp:
             return  # T3's own title/commit-message generation, not a chat
+    elif provider == "antigravity":
+        tp = tp if tp and os.path.exists(tp) else antigravity_transcript(sid)
     if not sid or not tp:
         log("stop(%s): missing session or transcript, skipped" % provider)
         return
@@ -386,7 +414,8 @@ def hook_stop(provider):
         "provider": provider,
         "session_id": sid,
         "transcript_path": tp,
-        "cwd": payload.get("cwd") or payload.get("workspaceRoot") or (payload.get("workspace_roots") or [""])[0],
+        "cwd": (payload.get("cwd") or payload.get("workspaceRoot")
+                or (payload.get("workspace_roots") or payload.get("workspacePaths") or [""])[0]),
         "queued_at": time.time(),
     }
     safe = re.sub(r"[^A-Za-z0-9_\-]", "_", "%s__%s" % (provider, sid))[:150]
@@ -518,13 +547,16 @@ def clean_user_text(text, is_meta=False):
 # refers to and which tools and steps a workflow uses. Pure reads are left out.
 READ_ONLY_TOOLS = {"Read", "Grep", "Glob", "LS", "ToolSearch", "TaskOutput", "TodoWrite", "TaskStop", "Monitor",
                    "read_file", "grep", "glob", "list_dir", "codebase_search", "file_search", "read_lints",
-                   "wait", "wait_agent", "sleep", "list_agents", "js", "StructuredOutput"}
+                   "wait", "wait_agent", "sleep", "list_agents", "js", "StructuredOutput",
+                   "view_file", "view_file_outline", "view_code_item", "grep_search", "find_by_name",
+                   "command_status", "read_terminal"}
 SHELL_TOOLS = {"bash", "shell", "exec", "exec_command", "local_shell", "run_terminal_cmd", "run_command"}
 READ_ONLY_CMD = re.compile(
     r"^\s*(?:cd\s+\S+\s*(?:&&|;)\s*)?(?:ls|cat|head|tail|grep|rg|sed -n|find|wc|echo|pwd|which|file|stat|tree|jq|"
     r"git\s+(?:-C\s+\S+\s+)?(?:status|log|diff|show|branch|rev-parse|remote|ls-files))(?:\s|$)")
 TARGET_KEYS = ("command", "cmd", "file_path", "path", "target_file", "notebook_path", "skill", "url", "query",
-               "pattern", "description", "task_name", "subagent_type", "title")
+               "pattern", "description", "task_name", "subagent_type", "title",
+               "CommandLine", "TargetFile", "AbsolutePath", "Url")
 
 
 def describe_action(name, args):
@@ -756,7 +788,43 @@ def parse_cursor(path, offset):
     return entries, end, None
 
 
-PARSERS = {"claude": parse_claude, "codex": parse_codex, "grok": parse_grok, "cursor": parse_cursor}
+AG_REQUEST_RE = re.compile(r"<USER_REQUEST>([\s\S]*?)</USER_REQUEST>")
+
+
+def parse_antigravity(path, offset):
+    """Antigravity transcripts: one step per line. The person's turns are USER_INPUT steps from USER_EXPLICIT,
+    with the typed text in <USER_REQUEST>; tool-call argument values are JSON-encoded strings."""
+    entries, end = [], offset
+    for line, pos in read_new_lines(path, offset):
+        end = pos
+        try:
+            o = json.loads(line)
+        except Exception:
+            continue
+        t, content = o.get("type"), o.get("content")
+        if t == "USER_INPUT" and o.get("source") == "USER_EXPLICIT" and isinstance(content, str):
+            for q in AG_REQUEST_RE.findall(content) or [content]:
+                c = clean_user_text(q)
+                if c:
+                    entries.append({"role": "user", "text": c, "ts": o.get("created_at", ""), "pos": pos})
+        elif t == "PLANNER_RESPONSE":
+            for call in o.get("tool_calls") or []:
+                args = {}
+                for k, v in (call.get("args") or {}).items():
+                    try:
+                        args[k] = json.loads(v) if isinstance(v, str) else v
+                    except ValueError:
+                        args[k] = v
+                a = describe_action(call.get("name"), args)
+                if a:
+                    entries.append({"role": "act", "text": a})
+            if isinstance(content, str) and content.strip():
+                entries.append({"role": "ai", "text": content.strip(), "ts": o.get("created_at", "")})
+    return entries, end, None
+
+
+PARSERS = {"claude": parse_claude, "codex": parse_codex, "grok": parse_grok, "cursor": parse_cursor,
+           "antigravity": parse_antigravity}
 
 
 # ---------- digest ----------
@@ -1406,10 +1474,12 @@ def note_use_report(days=7):
     cutoff, opened = time.time() - days * 86400, re.compile(r"brain/((?:projects|topics)/[\w.-]+\.md)")
     notes = sorted(str(p.relative_to(BRAIN)) for d in ("projects", "topics") for p in (BRAIN / d).glob("*.md"))
     out = []
-    for name, root in (("Claude", CLAUDE_SETTINGS.parent / "projects"), ("Codex", CODEX_HOME / "sessions"),
-                       ("Cursor", CURSOR_PROJECTS), ("Grok", GROK_SESSIONS)):
+    for name, root, pattern in (("Claude", CLAUDE_SETTINGS.parent / "projects", "**/*.jsonl"),
+                                ("Codex", CODEX_HOME / "sessions", "**/*.jsonl"),
+                                ("Cursor", CURSOR_PROJECTS, "**/*.jsonl"), ("Grok", GROK_SESSIONS, "**/*.jsonl"),
+                                ("Antigravity", ANTIGRAVITY_HOME.parent, ANTIGRAVITY_TRANSCRIPTS)):
         chats, counts = 0, {}
-        for f in (root.rglob("*.jsonl") if root.exists() else ()):
+        for f in (root.glob(pattern) if root.exists() else ()):
             try:
                 if f.stat().st_mtime < cutoff or "t3-cursor-text" in str(f):  # T3's title generator, not a chat
                     continue
