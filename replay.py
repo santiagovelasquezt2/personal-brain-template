@@ -30,10 +30,13 @@ def add_case(path, rule, msg, evidence=""):
     cases = load()
     cid = mind.sha("%s\0%s\0%s" % (msg["msg"], path, mind._norm(rule)))
     if cid not in cases:
-        cases[cid] = {"id": cid, "at": mind.now_iso(), "path": path, "rule": rule, "chat": msg["chat"],
-                      "provider": msg["provider"], "msg": msg["msg"], "asked": msg.get("asked", ""),
-                      "feedback": mind.clip(msg["user"], 800), "evidence": evidence,
-                      "rejected": msg.get("ai", ""), "rejected_chars": msg["chars"], "accepted": None}
+        case = {"id": cid, "at": mind.now_iso(), "path": path, "rule": rule, "chat": msg["chat"],
+                "provider": msg["provider"], "msg": msg["msg"], "asked": msg.get("asked", ""),
+                "feedback": mind.clip(msg["user"], 800), "evidence": evidence,
+                "rejected": msg.get("ai", ""), "rejected_chars": msg["chars"], "accepted": None}
+        if msg.get("model"):
+            case["model"] = msg["model"]
+        cases[cid] = case
         mind.write_json_atomic(CASES, cases)
 
 
@@ -59,15 +62,32 @@ def complete_cases(msgs, missed):
         mind.write_json_atomic(CASES, cases)
 
 
+def _split_ready(cases):
+    """(active ready cases, count skipped because their model is no longer active for that provider)."""
+    active = mind.active_models()
+    kept, retired = [], 0
+    for c in cases:
+        if not (c.get("accepted") and c.get("rejected")):
+            continue
+        m, p = c.get("model"), c.get("provider")
+        if m and p in active and m not in active[p]:
+            retired += 1
+            continue
+        kept.append(c)
+    return sorted(kept, key=lambda c: c["at"]), retired
+
+
 def ready_cases():
-    ready = [c for c in load().values() if c.get("accepted") and c.get("rejected")]
-    return sorted(ready, key=lambda c: c["at"])[-MAX_CASES:]
+    kept, _ = _split_ready(load().values())
+    return kept[-MAX_CASES:]
 
 
 def status_line():
     cases = list(load().values())
-    ready = sum(1 for c in cases if c.get("accepted") and c.get("rejected"))
-    return "%d ready, %d waiting for the reply the person accepted" % (ready, sum(c.get("accepted") is None and bool(c.get("rejected")) for c in cases))
+    kept, retired = _split_ready(cases)
+    waiting = sum(c.get("accepted") is None and bool(c.get("rejected")) for c in cases)
+    extra = " (%d from retired models skipped)" % retired if retired else ""
+    return "%d ready%s, %d waiting for the reply the person accepted" % (len(kept), extra, waiting)
 
 
 def accepted_slot(case):
