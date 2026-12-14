@@ -3,7 +3,8 @@
 Each miss is saved as a case: what the person asked, the reply they pushed back on, and the reply they accepted next.
 Before the learner or the weekly cleanup commits a change to `index.md` or to a note that holds a missed rule, a judge
 model reads the old rules and the new rules and, for each case, picks the reply those rules point to. The score is how
-many accepted replies the rules pick. A change that scores lower than the rules it replaces does not land.
+many accepted replies the rules pick. A change that scores lower than the rules it replaces does not land. The judge's
+score moves by 1 or 2 between two runs on the same rules, so a small drop is replayed a second time before it counts.
 """
 import json
 from pathlib import Path
@@ -17,6 +18,8 @@ SCHEMA = "replay_output.schema.json"
 MAX_CASES = 20        # the newest ready cases are replayed
 MIN_CASES = 5         # below this, the weekly cleanup also keeps its old size floor
 REPLY_CHARS = 1500    # each reply as the judge sees it; its full length is given beside it
+RECHECK = 2           # a drop this small can be the judge's own run-to-run change: replay both sides once more
+                      # (twice this when the old score was a saved one, which can also be a lucky one)
 
 
 def load():
@@ -63,8 +66,8 @@ def ready_cases():
 
 def status_line():
     cases = list(load().values())
-    ready = sum(1 for c in cases if c.get("accepted"))
-    return "%d ready, %d waiting for the reply the person accepted" % (ready, len(cases) - ready)
+    ready = sum(1 for c in cases if c.get("accepted") and c.get("rejected"))
+    return "%d ready, %d waiting for the reply the person accepted" % (ready, sum(c.get("accepted") is None and bool(c.get("rejected")) for c in cases))
 
 
 def accepted_slot(case):
@@ -76,11 +79,12 @@ def rules_text(files, read):
     return "\n\n".join("### %s\n%s" % (f, read(f).strip() or "(empty)") for f in files)
 
 
-def score(cfg, run_dir, rules, cases, tag):
-    """How many cases the judge resolves to the accepted reply under these rules. Cached by rules and cases."""
+def score(cfg, run_dir, rules, cases, tag, fresh=False):
+    """How many cases the judge resolves to the accepted reply under these rules. Cached by rules and cases;
+    `fresh` asks the judge again and replaces the saved score."""
     key = mind.sha(rules + "\0" + ",".join(c["id"] for c in cases))
     cache = mind.read_json(CACHE, {})
-    if key in cache:
+    if key in cache and not fresh:
         return cache[key]["score"], True
     items = []
     for c in cases:
@@ -122,8 +126,13 @@ def gate(cfg, run_dir, changed):
     try:
         before, cached = score(cfg, run_dir, old, cases, "old")
         after, _ = score(cfg, run_dir, new, cases, "new")
+        note = ("replayed %d saved miss(es): the old rules picked the accepted reply %d time(s)%s, the new rules %d"
+                % (len(cases), before, " (cached)" if cached else "", after))
+        if after < before and before - after <= RECHECK * (2 if cached else 1):
+            # One replay cannot tell a small drop from the judge's own noise, and a saved score can be a lucky one.
+            before, _ = score(cfg, run_dir, old, cases, "old-2", fresh=True)
+            after, _ = score(cfg, run_dir, new, cases, "new-2", fresh=True)
+            note += "; replayed again: %d and %d" % (before, after)
     except Exception as e:  # the brain must never get worse unchecked: no replay, no rule change
         return "reject", "could not replay the saved misses (%s)" % mind.clip(str(e), 160), judged
-    note = ("replayed %d saved miss(es): the old rules picked the accepted reply %d time(s)%s, the new rules %d"
-            % (len(cases), before, " (cached)" if cached else "", after))
     return ("reject" if after < before else "pass"), note, judged

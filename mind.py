@@ -105,7 +105,7 @@ CONTEXT_HEADER = f"""Use Personal Brain on each turn when earlier decisions, pre
 - Use relevant available skills. Keep memory use quiet unless it changes the answer.
 - Before you ask the user to check your work, run the `## Run & verify` commands in the project's note, and report what they showed. Ask the user only about what those commands cannot check.
 - When the user states a lasting preference or changes what you should remember, use Tune Brain at {ENGINE / "skills/tune-brain/SKILL.md"}. Plain language is enough. History and undo: {ENGINE / "README.md"}. Never store secrets.
-- Personal lint rules live only in {LINT}. Never copy a rule, its config or a hook script into a repository, commit or PR; if a tool needs a local file in a repo, list it in `.git/info/exclude`, not `.gitignore`. When you see the same code mistake a second time, propose a rule with `python3 {ENGINE / "mind.py"} lint propose` (`lint help` explains it), show the user its summary, and run `lint approve` only after the user approves that rule.
+- Personal lint rules live only in {LINT}, never in a repository, commit or PR. On the second sighting of a code mistake, propose a rule (`python3 {ENGINE / "mind.py"} lint help`) and approve it only after the user does.
 """
 
 SECRET_PATTERNS = [  # case-sensitive token shapes
@@ -266,6 +266,9 @@ def render_context(cfg=None):
         room = max(0, budget - len(sep + tail) - len(note))
         index = (head[:room].rsplit("\n", 1)[0] + note + sep + tail)[:budget]
         log("index.md is over the context limit; context was cut")
+    found = EVERY_REPLY_RE.search(index)
+    if found and len(found.group(1).strip()) > EVERY_REPLY_LIMIT:
+        log("`## Every reply` is over %d characters; the reminder sent with each message is cut" % EVERY_REPLY_LIMIT)
     text = CONTEXT_HEADER + notice + "\n---\n\n" + index + folders + "\n"
     write_text_atomic(CONTEXT, text)
     if CURSOR_RULE.exists():  # created by install; Cursor rules need frontmatter, so it's a copy, not a link
@@ -511,6 +514,7 @@ def in_cursor(payload):
     return bool(payload.get("cursor_version") or os.environ.get("CURSOR_VERSION"))
 
 
+EVERY_REPLY_LIMIT = 1300  # characters of `## Every reply` sent with each message; the prompts ask for 1200 at most
 EVERY_REPLY_RE = re.compile(r"^## Every reply[ \t]*\n(.*?)(?=^## |\Z)", re.S | re.M)
 
 
@@ -522,7 +526,7 @@ def hook_prompt():
     found = EVERY_REPLY_RE.search(read_text(BRAIN / "index.md"))
     rules = found.group(1).strip() if found else ""
     if rules:
-        text = "Personal Brain, shape of this reply (the request itself takes priority):\n" + clip(rules, 800)
+        text = "Personal Brain, shape of this reply (the request itself takes priority):\n" + clip(rules, EVERY_REPLY_LIMIT)
         print(json.dumps({"hookSpecificOutput": {"hookEventName": "UserPromptSubmit", "additionalContext": text}}))
 
 
@@ -714,7 +718,9 @@ SKIP_PREFIXES = (
     "Run the `continual-learning` skill now", "Briefly inform the user about the task result",
     "The beginning of the above subagent result", "<side_chat_boundary",
     "[T3 Code: the agent in T3 thread",  # a brief or report from another agent, not the person
+    "<ci-monitor-event", "Note: the T3 server restarted", "Codebase and user instructions are shown below",
 )
+HARNESS_COMMANDS = {"compact", "model", "clear", "context", "cost", "status", "resume"}  # they steer the app, not the work
 
 
 def expand_citations(text):
@@ -741,7 +747,7 @@ def expand_citations(text):
 
 # Blocks that harnesses (T3, Cursor) wrap around what the person typed.
 WRAPPER_RE = re.compile(r"<(t3_[a-z_]+|runtime_info|timestamp|pull_request_linking|image_files|attached_files|"
-                        r"external_links|git_diff_from_branch_to_main|plan_path)(?:\s[^>]*)?>[\s\S]*?</\1>")
+                        r"external_links|git_diff_from_branch_to_main|plan_path|artifact-view-context)(?:\s[^>]*)?>[\s\S]*?</\1>")
 ATTACHED_SKILLS_RE = re.compile(r"<manually_attached_skills>([\s\S]*?)</manually_attached_skills>")
 USER_REQUEST_RE = re.compile(r"<user_request>([\s\S]*?)</user_request>")
 CHAT_SELECTION_RE = re.compile(r"```chat_selection\n[\s\S]*?selected_text:\n([\s\S]*?)\n```")
@@ -765,8 +771,8 @@ def clean_user_text(text, is_meta=False):
         return None
     m = CMD_NAME_RE.search(text)
     if m and text.lstrip().startswith(("<command-message>", "<command-name>")):
-        if is_meta:
-            return None  # the assistant invoked this skill itself
+        if is_meta or m.group(1).strip() in HARNESS_COMMANDS:
+            return None  # the assistant invoked this skill itself, or the command says nothing about the work
         args = CMD_ARGS_RE.search(text)
         a = (args.group(1).strip() if args else "")
         return "[ran skill/command /%s]%s" % (m.group(1).strip(), (" " + a) if a else "")
@@ -1131,8 +1137,9 @@ def summarize_actions(acts, limit=8, extra=5):
     return out[:3] + ["(%d more)" % (len(uniq) - len(out))] + out[3:]
 
 
-def new_pairs(entries, seen):
-    """Each new human message, with what the AI did and the tail of what it said right before it."""
+def new_pairs(entries, seen, asked=""):
+    """Each new human message, with what the AI did and the tail of what it said right before it. `asked` is the
+    chat's last human message from an earlier run: a run starts after that message, at the reply to it."""
     pairs, prev_ai, acts = [], "", []
     for e in entries:
         if e["role"] == "ai":
@@ -1147,8 +1154,8 @@ def new_pairs(entries, seen):
             chars = len(ai)  # the full length is measured; only the digest copy is shortened
             if len(ai) > 900:  # the opening shows whether the reply led with the answer; the end is what the person reacts to
                 ai = ai[:350] + " […] " + ai[-500:]
-            pairs.append((h, ai, clip(e["text"], 2500), summarize_actions(acts), chars, full))
-        prev_ai, acts = "", []
+            pairs.append((h, ai, clip(e["text"], 2500), summarize_actions(acts), chars, full, asked))
+        prev_ai, acts, asked = "", [], e["text"]  # `asked` is the message that the next reply answers
     return pairs
 
 
@@ -1752,7 +1759,8 @@ def note_use_report(days=7):
         chats, counts = 0, {}
         for f in (root.glob(pattern) if root.exists() else ()):
             try:
-                if f.stat().st_mtime < cutoff or "t3-cursor-text" in str(f):  # T3's title generator, not a chat
+                if f.stat().st_mtime < cutoff or "t3-cursor-text" in str(f) or "subagents" in f.parts:
+                    # T3's title generator and subagent transcripts are not chats
                     continue
                 text = f.read_text(errors="ignore")
             except Exception:
@@ -1882,7 +1890,8 @@ def process_batch(cfg, batch):
     """Learn from one batch. Returns (outcome, sessions_to_put_back)."""
     cursors = read_json(STATE / "cursors.json", {})
     seen_all = read_json(STATE / "seen.json", {})
-    done_cursors, done_seen = {}, {}  # saved once the run succeeds (or had nothing to learn)
+    asked_all = read_json(STATE / "asked.json", {})  # each chat's last human message: what its next reply answers
+    done_cursors, done_seen, done_asked = {}, {}, {}  # saved once the run succeeds (or had nothing to learn)
     sections, included, later, msgs = [], [], [], []
     budget = int(cfg["max_digest_chars"])
     per_session = int(cfg["max_user_messages_per_session"])
@@ -1890,21 +1899,29 @@ def process_batch(cfg, batch):
     for f, it in sorted(batch, key=lambda x: float(x[1].get("queued_at", 0))):  # oldest first
         prov, tp = it.get("provider"), it.get("transcript_path")
         parser = PARSERS.get(prov)
+        first_tp = tp
+        if prov == "codex" and tp and not os.path.exists(tp):  # T3 moves a finished Codex chat here
+            moved = CODEX_HOME / "archived_sessions" / os.path.basename(tp)
+            tp = str(moved) if moved.is_file() else tp
         if not parser or not tp or not os.path.exists(tp):
             log("skip %s %s: no parser or transcript" % (prov, tp))
             continue
         key = "%s:%s" % (prov, it.get("session_id"))
         try:
-            entries, end, skip = parser(tp, int(cursors.get(tp, 0)))
+            start = max(int(cursors.get(tp, 0)), int(cursors.get(first_tp, 0)))  # a moved chat keeps its place
+            entries, end, skip = parser(tp, start)
         except Exception as e:
             log("parse failed %s: %r" % (tp, e))
             continue
         seen = list(seen_all.get(key, []))
-        pairs = [] if skip else new_pairs(entries, seen)
+        pairs = [] if skip else new_pairs(entries, seen, asked_all.get(key, ""))
+        last = next((redact(clip(e["text"], 800)) for e in reversed(entries) if e["role"] == "user"), None)
         if skip:
             log("skip %s: %s" % (key, skip))
         if not pairs:
             done_cursors[tp] = end
+            if last:
+                done_asked[key] = last
             continue
         remote = project_hint(it.get("cwd", ""))
         total = len(pairs)
@@ -1919,27 +1936,30 @@ def process_batch(cfg, batch):
         budget -= len(text)
         sections.append(text)
         chat = sha(it.get("session_id") or tp)
-        asked = ""
         for p in pairs:  # each message with the full reply before it and the message that reply answered
             msgs.append({"chat": chat, "provider": prov, "msg": p[0], "user": redact(p[2]), "chars": p[4],
-                         "ai": redact(clip(p[5] if len(p) > 5 else p[1], 3000)), "asked": asked})
-            asked = redact(clip(p[2], 800))
+                         "ai": redact(clip(p[5], 3000)), "asked": redact(clip(p[6], 800))})
         complete = len(pairs) == total
         # A trimmed session keeps its cursor: the included messages are marked seen,
         # and the rest are picked up by the next run.
-        included.append((tp if complete else None, end, key, seen + [p[0] for p in pairs]))
+        included.append((tp if complete else None, end, key, seen + [p[0] for p in pairs], last))
         if not complete:
             later.append((f, it))
 
     def save_progress(with_included):
-        for tp, end, key, seen in (included if with_included else []):
+        for tp, end, key, seen, last in (included if with_included else []):
             if tp:
                 done_cursors[tp] = end
+                if last:
+                    done_asked[key] = last
             done_seen[key] = seen[-400:] if tp else seen  # a trimmed session needs every hash until it's done
         cursors.update(done_cursors)
         seen_all.update(done_seen)
         write_json_atomic(STATE / "cursors.json", cursors)
         write_json_atomic(STATE / "seen.json", seen_all)
+        if done_asked:
+            kept = {k: v for k, v in asked_all.items() if k not in done_asked}
+            write_json_atomic(STATE / "asked.json", dict(list({**kept, **done_asked}.items())[-500:]))  # the newest chats
 
     if not sections:
         save_progress(False)
